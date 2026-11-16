@@ -1,59 +1,129 @@
-# Lane Keep Assist (LKA) – Team Asterix, aBAJA 2027
+<div align="center">
 
-A camera-based system that teaches a computer **where the road is and where the lane lines are**, so an autonomous buggy can stay inside its lane.
+# 🛣️ Lane Keep Assist
 
-Built by the Software & Perception sub-team of **Team Asterix** for the SAE India **aBAJA 2027** competition.
+### Camera-based lane and road segmentation for an autonomous Baja buggy
+
+**Team Asterix · Software & Perception · SAE India aBAJA 2027**
+
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-U--Net%20%2B%20MobileNetV2-EE4C2C?logo=pytorch&logoColor=white)
+![OpenCV](https://img.shields.io/badge/OpenCV-video%20pipeline-5C3EE8?logo=opencv&logoColor=white)
+![Status](https://img.shields.io/badge/status-early%20prototype-orange)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+<img src="docs/images/demo.gif" alt="Model output on a road video: camera view on the left, predicted road and lane lines on the right" width="100%">
+
+<sub>Left: camera video. Right: what the model sees. <b>Green</b> = road between the lines, <b>yellow</b> = lane lines.</sub>
+
+</div>
 
 ---
 
-## What does it do? (in plain words)
+## 📌 What is this?
 
-1. The camera sees the path in front of the vehicle.
-2. A small neural network colours every pixel as one of three things:
-   - **road** – the drivable area between the lines
-   - **lane** – the painted lane line
-   - **background** – everything else (trees, grass, walls)
-3. Later stages (planning and steering control) use that road/lane picture to keep the vehicle between the lines.
+Our buggy has to **steer itself and stay inside its lane**. Before it can steer, it has to *see* the lane.
 
-This repository is the **"seeing" part**: label pictures, train the network, and test it on video.
+This repository is that "seeing" part. A small neural network looks at each camera frame and labels every pixel as one of three things:
 
-## Example
+| Colour | Class | Meaning |
+|:---:|---|---|
+| 🟩 | **road** | the drivable area between the two lane lines |
+| 🟨 | **lane** | the painted lane line |
+| ⬛ | **background** | everything else: trees, grass, kerbs, walls |
 
-The left picture is a frame from our campus test video. The right picture shows how we teach the network: in the labelling tool (CVAT) we trace the **road** (polygon) and the **lane lines** (lines) by hand.
+The repository holds the whole workflow: cut a video into frames, label them, train the model, and test it on video.
 
-| Camera frame (input) | Our labelling in CVAT |
-|---|---|
-| ![Unannotated frame](docs/images/unannotated_image.jpg) | ![Annotated frame in CVAT](docs/images/annotated_image.png) |
+## 🎯 Why we built it
 
-## Why it matters for the competition
+In the aBAJA **Lane Keep Assist** event the vehicle steers itself at about 30 km/h inside a 3.5 m wide lane. The score depends on how long it stays inside, and the run is disqualified if all four wheels leave the lane. Reliable lane perception is the first requirement.
 
-The aBAJA rulebook's Lane Keep Assist event asks the vehicle to steer itself at about 30 km/h and stay inside a 3.5 m lane. Staying inside is scored by time, and the run is disqualified if all four wheels leave the lane. The vehicle must therefore know where the lane is, and that is what this model provides.
+## 🖼️ Results
 
-## How it works
+**A road the model was not trained on.** All training frames came from one campus video. This clip was recorded at a different place:
 
-```
- video  ->  frames  ->  label in CVAT  ->  training set  ->  train  ->  predict on video
- (01)        (01)           (you)             (02, 03)        (04)          (05)
+![Result on a new road](docs/images/result_new_road.jpg)
+
+**Heavy tree shadows on a campus path.** Shadows are the hardest condition for us, because a shadow edge can look like a line:
+
+![Result under tree shadows](docs/images/result_campus_shadows.jpg)
+
+<sub>The <code>confidence</code> number is the model's average certainty for that frame. It is not an accuracy score.</sub>
+
+### Numbers
+
+Measured on 8 hand-labelled frames that were kept out of training:
+
+| Class | IoU |
+|---|:---:|
+| background | 0.93 |
+| road | 0.71 |
+| lane | 0.47 |
+| **mean (mIoU)** | **0.71** |
+
+IoU is the overlap between the model's answer and our hand label (1.0 is a perfect match). Lane lines score lowest because they are only a few pixels wide.
+
+<img src="docs/images/training_curve.png" alt="Validation IoU per class over 80 training epochs" width="85%">
+
+> [!NOTE]
+> This is an **early prototype**. It was trained on only 31 frames from a single video, and 8 test frames is a very small sample, so treat the numbers as rough. The pictures above are examples, not a guarantee for every road.
+
+## ⚙️ How it works
+
+```mermaid
+flowchart LR
+    A[🎥 Video] --> B[01 · Extract frames]
+    B --> C[✏️ Label in CVAT]
+    C --> D[02 · Build dataset]
+    D --> E[03 · Train / val split]
+    E --> F[04 · Train model]
+    F --> G[05 · Predict on video]
+    G -. least-sure frames + draft labels .-> C
 ```
 
 | Step | Script | What it does |
-|---|---|---|
-| 1 | `scripts/01_extract_frames.py` | Cuts a video into still pictures to label |
-| 2 | `scripts/02_cvat_to_dataset.py` | Turns the CVAT export into training masks (0 = background, 1 = road, 2 = lane) |
-| 3 | `scripts/03_make_split.py` | Splits the labelled pictures into training and validation sets |
-| 4 | `scripts/04_train.py` | Trains the network (U-Net with a MobileNetV2 encoder) |
-| 5 | `scripts/05_predict.py` | Runs the trained model on a video, and picks the frames it is least sure about to label next |
-| – | `scripts/lane_common.py` | Shared helpers (classes, colours, model loading) |
+|:---:|---|---|
+| 1 | [`01_extract_frames.py`](scripts/01_extract_frames.py) | Cuts a video into still frames to label |
+| 2 | [`02_cvat_to_dataset.py`](scripts/02_cvat_to_dataset.py) | Turns the CVAT export into pixel masks (0 background, 1 road, 2 lane) |
+| 3 | [`03_make_split.py`](scripts/03_make_split.py) | Splits the frames into training and validation sets |
+| 4 | [`04_train.py`](scripts/04_train.py) | Trains the network |
+| 5 | [`05_predict.py`](scripts/05_predict.py) | Runs the model on a video, and picks the frames to label next |
+| – | [`lane_common.py`](scripts/lane_common.py) | Shared helpers |
 
-## Quick start
+### How we label
 
-**1. Install** (Python 3.10 or newer):
+We trace the **road** as a polygon and the **lane lines** as lines in [CVAT](https://www.cvat.ai/), a free labelling tool.
+
+| Camera frame | Labelled in CVAT |
+|:---:|:---:|
+| ![Camera frame](docs/images/unannotated_image.jpg) | ![The same kind of frame labelled in CVAT](docs/images/annotated_image.png) |
+
+### The model
+
+```mermaid
+flowchart LR
+    I[Image<br/>480 × 288] --> E[Encoder<br/>MobileNetV2<br/>pretrained on ImageNet]
+    E --> D[Decoder<br/>U-Net]
+    E -. skip connections<br/>keep fine detail .-> D
+    D --> M[Mask<br/>road / lane / background]
+```
+
+- **Encoder (MobileNetV2):** already knows edges, textures and shapes from ImageNet, so we need few labelled frames.
+- **Decoder (U-Net):** rebuilds a full-size mask. Its skip connections bring back the fine detail needed for thin lane lines.
+- **Size:** about 6.7 million parameters (26 MB), chosen to suit a Jetson Orin Nano on the vehicle.
+- **Training:** class-weighted cross-entropy + Dice loss, AdamW, 80 epochs, with random synthetic shadows added to the training images.
+
+## 🚀 Quick start
+
+**1. Install**
 
 ```bash
+git clone https://github.com/Kathin007/Lane_Keep_Assist.git
+cd Lane_Keep_Assist
 pip install -r requirements.txt
 ```
 
-**2. Try the trained model on a video** (a first model is included in `weights/`):
+**2. Try the included model on your own video**
 
 ```bash
 python scripts/05_predict.py --weights weights/best.pt --video my_video.mp4 --out result.mp4
@@ -61,58 +131,69 @@ python scripts/05_predict.py --weights weights/best.pt --video my_video.mp4 --ou
 
 Add `--zed-left` if the video is a ZED camera side-by-side recording.
 
-**3. Train your own model:**
+<details>
+<summary><b>3. Train your own model</b> (click to open)</summary>
 
 ```bash
-# cut the video into frames
+# 1) cut the video into frames
 python scripts/01_extract_frames.py --video my_video.mp4 --prefix A
 
-# label frames/round1 in CVAT with two labels: road (polygon) and lane (polyline)
-# export as "CVAT for images 1.1" -> round1.zip
+# 2) label the pictures in frames/round1 with CVAT
+#    labels: road (polygon), lane (polyline)
+#    export format: "CVAT for images 1.1"  ->  round1.zip
 
+# 3) build the dataset, split it, train
 python scripts/02_cvat_to_dataset.py --export round1.zip --frames frames/round1
 python scripts/03_make_split.py
 python scripts/04_train.py --name run1
 ```
 
-The result is saved in `runs/run1/best.pt`. Open `dataset/preview/` after step 2 and check that the labels look right before you train.
+Check the pictures in `dataset/preview/` before training. The trained model is saved as `runs/run1/best.pt`.
 
-**4. Improve the model (round 2):** run `05_predict.py` with `--frames` on new frames. It writes `round2/prelabels.xml` with draft labels, which you load into CVAT and only correct. This is faster than labelling from scratch.
+</details>
 
-## Current results
+<details>
+<summary><b>4. Improve it with a second labelling round</b> (click to open)</summary>
 
-The first model (`weights/best.pt`) was trained for 80 epochs on **31 labelled frames** and checked on 8 frames that it never trained on.
+```bash
+python scripts/05_predict.py --weights runs/run1/best.pt --frames frames/all --skip-labelled dataset
+```
 
-| Class | IoU |
-|---|---|
-| background | 0.93 |
-| road | 0.68 |
-| lane | 0.43 |
-| **mean (mIoU)** | **0.68** |
+This picks the frames the model is least sure about and writes draft labels to `round2/prelabels.xml`. Load them into CVAT, correct them, export, and run steps 2 to 4 again. Correcting drafts is much faster than labelling from scratch.
 
-IoU is the overlap between the model's answer and our hand labels (1.0 is perfect). The lane lines are the hardest part because they are thin.
+</details>
 
-**This is an early version.** It uses one video from a single campus path, and only 8 frames to test on, so these numbers are rough. More labelled frames from different places and lighting (sun, shade, wet ground) are the next step.
+## 🗺️ Roadmap
 
-## Known limits and next steps
+- [x] Labelling and training pipeline
+- [x] First model trained on campus video
+- [x] Video prediction with overlay
+- [ ] Label more videos (new places, sun, shade, wet road)
+- [ ] Turn the mask into a lane centre-line and lateral offset
+- [ ] Connect to the steering controller (ROS 2)
+- [ ] Test in simulation (IPG CarMaker), then on the vehicle with the ZED 2i camera
 
-- Trained on a small dataset from one location.
-- Some lane paint in the training frames is not yet labelled.
-- "Road" means the corridor between the two lines, not the whole tarmac.
-- The campus training path is not the rulebook LKA reference track.
-- Still to do: label more video, connect the output to the planner and steering controller, and test in simulation (IPG CarMaker) and on the vehicle.
+## ⚠️ Known limits
 
-## Repository layout
+- Small dataset: 39 labelled frames from one video.
+- Some lane paint in the training frames is still unlabelled.
+- "Road" means the corridor between the two lines, not all of the tarmac, so the green area can stop short of the lines.
+- It only perceives the lane. Nothing here steers the vehicle yet.
+
+## 📁 Repository layout
 
 ```
 Lane_Keep_Assist/
-├── README.md
+├── scripts/          the five pipeline steps + shared helpers
+├── weights/          trained model (best.pt), its settings and training log
+├── docs/images/      pictures used in this README
 ├── requirements.txt
-├── scripts/            the five pipeline steps + shared helpers
-├── weights/            first trained model, its settings and training log
-└── docs/images/        pictures used in this README
+└── LICENSE
 ```
 
-## Team
+## 👥 Team
 
-Team Asterix – Software & Perception, aBAJA 2027.
+**Team Asterix**, Software & Perception sub-team, PSG Institute of Technology and Applied Research.
+Built for SAE India aBAJA 2027.
+
+Released under the [MIT License](LICENSE).
