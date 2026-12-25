@@ -88,6 +88,7 @@ flowchart LR
 | 3 | [`03_make_split.py`](scripts/03_make_split.py) | Splits the frames into training and validation sets |
 | 4 | [`04_train.py`](scripts/04_train.py) | Trains the network |
 | 5 | [`05_predict.py`](scripts/05_predict.py) | Runs the model on a video, and picks the frames to label next |
+| 6 | [`06_drive.py`](scripts/06_drive.py) | Turns the mask into a lane path in metres and a steering angle (see [Steering](#-steering)) |
 | – | [`lane_common.py`](scripts/lane_common.py) | Shared helpers |
 
 ### How we label
@@ -112,6 +113,29 @@ flowchart LR
 - **Decoder (U-Net):** rebuilds a full-size mask. Its skip connections bring back the fine detail needed for thin lane lines.
 - **Size:** about 6.7 million parameters (26 MB), chosen to suit a Jetson Orin Nano on the vehicle.
 - **Training:** class-weighted cross-entropy + Dice loss, AdamW, 80 epochs, with random synthetic shadows added to the training images.
+
+## 🛞 Steering
+
+```mermaid
+flowchart LR
+    M[Mask] --> G[Lane lines in metres] --> C[Lane centre path] --> P[Pure pursuit] --> S["S:&lt;angle&gt; message"]
+    G -. one line missing: visible line + half a lane .-> C
+    C -. lane lost: wheels return to straight .-> P
+```
+
+- [`lane_geometry.py`](scripts/lane_geometry.py) projects the lane pixels onto the ground. If only one line is visible, the centre is that line shifted by half a lane width.
+- [`pure_pursuit.py`](scripts/pure_pursuit.py) aims at a point on the path ahead and gets the wheel angle from the wheelbase. It looks further ahead at higher speed.
+- [`steering_link.py`](scripts/steering_link.py) sends `S:<angle>` 50 times a second. `+` means steer right.
+
+```bash
+python scripts/06_drive.py --video my_video.mp4 --out drive.mp4    # shows the path and angle, sends nothing
+python -m pytest tests                                             # includes a simulated drive through the rulebook turns
+```
+
+> [!WARNING]
+> The values in [`config/vehicle.yaml`](config/vehicle.yaml) marked `CONFIRM` are placeholders. Distances and steering angles are wrong until they are measured, and `--port` refuses to send commands until `confirmed` is `true`. Do the first test with the wheels off the ground, and check that a positive angle turns them right. This has not run on a Jetson, a live ZED camera or the vehicle yet.
+
+The one-line fallback idea comes from [tsiggi/LaneAssist](https://github.com/tsiggi/LaneAssist): "VROOM - BFMC 2023 Competition Project", contributed by Christos-Alexandros Tsingiropoulos.
 
 ## 🚀 Quick start
 
@@ -169,8 +193,10 @@ This picks the frames the model is least sure about and writes draft labels to `
 - [x] First model trained on campus video
 - [x] Video prediction with overlay
 - [ ] Label more videos (new places, sun, shade, wet road)
-- [ ] Turn the mask into a lane centre-line and lateral offset
-- [ ] Connect to the steering controller (ROS 2)
+- [x] Turn the mask into a lane centre-line and lateral offset
+- [x] Pure pursuit steering, tested in a simple simulation
+- [ ] Measure the vehicle values and test the steering link on the bench
+- [ ] Speed test on the Jetson, and a real speed signal
 - [ ] Test in simulation (IPG CarMaker), then on the vehicle with the ZED 2i camera
 
 ## ⚠️ Known limits
@@ -178,13 +204,15 @@ This picks the frames the model is least sure about and writes draft labels to `
 - Small dataset: 39 labelled frames from one video.
 - Some lane paint in the training frames is still unlabelled.
 - "Road" means the corridor between the two lines, not all of the tarmac, so the green area can stop short of the lines.
-- It only perceives the lane. Nothing here steers the vehicle yet.
+- The steering has only been tested in a simple simulation without tyre slip, not on the vehicle.
 
 ## 📁 Repository layout
 
 ```
 Lane_Keep_Assist/
-├── scripts/          the five pipeline steps + shared helpers
+├── scripts/          the pipeline steps, steering and shared helpers
+├── config/           vehicle and camera values
+├── tests/            steering tests
 ├── weights/          trained model (best.pt), its settings and training log
 ├── docs/images/      pictures used in this README
 ├── requirements.txt
