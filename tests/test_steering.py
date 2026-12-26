@@ -116,6 +116,20 @@ def test_lines_with_wrong_spacing_are_not_averaged():
     assert estimator().update(mask, 0.0).status in ("left", "right")
 
 
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_line_that_flares_out_near_the_camera_is_not_a_bend(side):
+    """As in the first seconds of college_lane: one line is seen nearer than the other and turns away from the lane there."""
+    x = np.arange(3.2, 9, 0.05)
+    flare = np.arange(0, 1.0, 0.05)
+    near = np.stack([3.2 - 0.6 * flare, side * -(1.75 + flare)], 1)[::-1]
+    mask = np.zeros((288, 480), np.uint8)
+    for line in (np.vstack([near, np.stack([x, 0 * x - side * 1.75], 1)]), np.stack([x, 0 * x + side * 1.75], 1)):
+        u, v = PROJ.resized(480, 288).to_image(*line.T)
+        cv2.polylines(mask, [np.stack([u, v], 1).round().astype(np.int32)], False, 2, 3)
+    path = estimator().update(mask, 0.0)
+    assert path.status == "both" and np.abs(path.points[:, 1]).max() < 0.25 and abs(path.curvature()) < 0.1
+
+
 def test_a_wrong_last_path_does_not_mislead_the_next_frame():
     """As at 16 s in college_lane: the last path pointed across the right line, which was then taken for the left one."""
     est, trk = estimator(), track(4, (-90,), lead=6)

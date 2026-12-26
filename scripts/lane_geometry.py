@@ -113,6 +113,7 @@ def _nearest(points, p):
 class LaneEstimator:
     CELL_M, SIDE_M = 0.05, 7.0              # top view: cell size, and how far it reaches to each side
     MIN_LENGTH_M = 0.7                      # shorter pieces of paint are ignored
+    NEAR_M, FLARE_DEG = 2.5, 25             # one-line start of the path that may be dropped: longest, sharpest per metre
     SHORT_M = 3.0                           # a path shorter than this is checked again without using the last path
 
     def __init__(self, projector, lane_id, cfg):
@@ -195,7 +196,7 @@ class LaneEstimator:
     def _walk(self, sides, start, heading):
         """Walk along the lane. Returns the centre points and which lines supported them."""
         p, h = np.array(start, float), np.array(heading, float)
-        path, used, blind, seen = [], {1: 0, -1: 0}, 0.0, 0
+        path, both, used, blind, seen = [], [], {1: 0, -1: 0}, 0.0, 0
         for _ in range(round(2 * self.cfg["max_range_m"] / STEP_M)):
             p = p + STEP_M * h
             found = {}
@@ -231,7 +232,16 @@ class LaneEstimator:
                     break
             if found or path:
                 path.append(p.copy())
+                both.append(len(found) == 2)
         path = np.array(path[:seen])
+        # The nearest metres often show one line only. If that line flares out there more sharply than any lane we could
+        # drive, it is not a bend: start the path where both lines are seen.
+        k = both.index(True) if True in both else 0
+        if 0 < k <= round(self.NEAR_M / STEP_M) and len(path) > k + 8 and all(both[k: k + 8]):
+            d = np.diff(path[: k + 5], axis=0)
+            a = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+            if np.abs(a[4:] - a[:-4]).max(initial=0) > math.radians(self.FLARE_DEG):
+                path, seen = path[k:], seen - k
         for _ in range(2 if seen > 2 else 0):                        # take out the small steps left by the top view's cells
             path[1:-1] = (path[:-2] + 2 * path[1:-1] + path[2:]) / 4
         return path, used
