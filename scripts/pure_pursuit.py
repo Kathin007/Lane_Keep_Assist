@@ -14,6 +14,9 @@ On a bend of radius R it cuts by about Ld^2 / (8 R). R is measured on the path t
 
 The camera does not see the bend right beside the vehicle, so the bend the wheels are steering counts as well.
 Ld shrinks at once when a turn comes into view and grows back slowly.
+
+The point must also lie at least beyond_paint_m past the first paint the camera sees. The start of the path only tells
+how far the vehicle is from the centre, not where the lane goes: aiming there steers the wrong way at the start of a bend.
 Sign of the result: + = steer RIGHT (the team's convention). It is the angle at the road wheels, in degrees.
 """
 import math
@@ -64,7 +67,9 @@ class PurePursuit:
         if abs(own) > abs(self.curve):
             self.curve = own
         ld, self.turn = self.lookahead(speed_mps, self.curve, speed_known)
-        self.ld = ld if self.ld is None else min(ld, self.ld + self.GROW_MPS * dt)
+        first = math.hypot(path.points[0, 0] + self.ahead, path.points[0, 1])
+        ld = max(ld, first + self.cfg["beyond_paint_m"])
+        self.ld = ld if self.ld is None else max(min(ld, self.ld + self.GROW_MPS * dt), first + self.cfg["beyond_paint_m"])
         p = path.points
         end = p[-1] - p[-min(5, len(p))]                      # at most 1.5 m past the seen paint
         end = end / max(np.hypot(*end), 1e-6)

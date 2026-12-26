@@ -24,11 +24,13 @@ import numpy as np
 class GroundProjector:
     """Pinhole camera above flat ground. fx, fy, cx, cy belong to an image of the given width and height."""
 
-    def __init__(self, fx, fy, cx, cy, width, height, height_m, pitch_deg, lateral_offset_m=0.0):
+    def __init__(self, fx, fy, cx, cy, width, height, height_m, pitch_deg, lateral_offset_m=0.0,
+                 yaw_deg=0.0):
         self.fx, self.fy, self.cx, self.cy = fx, fy, cx, cy
         self.width, self.height = width, height
         self.h, self.side = height_m, lateral_offset_m
         self.sin, self.cos = math.sin(math.radians(pitch_deg)), math.cos(math.radians(pitch_deg))
+        self.yaw_sin, self.yaw_cos = math.sin(math.radians(yaw_deg)), math.cos(math.radians(yaw_deg))   # + = points left
 
     @classmethod
     def from_fov(cls, hfov_deg, width, height, **mount):
@@ -49,11 +51,13 @@ class GroundProjector:
         down = self.sin + b * self.cos
         with np.errstate(divide="ignore", invalid="ignore"):
             t = np.where(down > 1e-6, self.h / down, np.inf)
-            return t * (self.cos - b * self.sin), self.side - t * a
+            x, y = t * (self.cos - b * self.sin), -t * a                     # along the camera's own direction
+            return x * self.yaw_cos - y * self.yaw_sin, self.side + x * self.yaw_sin + y * self.yaw_cos
 
     def to_image(self, x, y):
         """(x, y) in metres -> pixels."""
         x, y = np.asarray(x, float), np.asarray(y, float) - self.side
+        x, y = x * self.yaw_cos + y * self.yaw_sin, -x * self.yaw_sin + y * self.yaw_cos
         depth = x * self.cos + self.h * self.sin
         return self.cx - self.fx * y / depth, self.cy + self.fy * (self.h * self.cos - x * self.sin) / depth
 
@@ -123,12 +127,18 @@ class LaneEstimator:
         """Lane pixels from above. Row = distance ahead, column = distance to the left."""
         if self.warp_size != mask.shape:
             cam = self.cam.resized(mask.shape[1], mask.shape[0])
-            cells = np.float32([[0, 0], [self.cols, 0], [self.cols, self.rows], [0, self.rows]])
+            half = self.rows / 2                                          # far cells only: always in front of the camera
+            cells = np.float32([[0, half], [self.cols, half], [self.cols, self.rows], [0, self.rows]])
             u, v = cam.to_image(self.cfg["min_range_m"] + cells[:, 1] * self.CELL_M, cells[:, 0] * self.CELL_M - self.SIDE_M)
             self.warp = cv2.getPerspectiveTransform(cells, np.float32(np.stack([u, v], 1)))
+            row, col = np.mgrid[: self.rows, : self.cols]
+            x, y = self.cfg["min_range_m"] + row * self.CELL_M, col * self.CELL_M - self.SIDE_M - cam.side
+            self.behind = x * cam.yaw_cos + y * cam.yaw_sin < 0.3          # a turned camera does not see these cells
             self.warp_size = mask.shape
         paint = (mask == self.lane_id).astype(np.uint8)
-        return cv2.warpPerspective(paint, self.warp, (self.cols, self.rows), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        top = cv2.warpPerspective(paint, self.warp, (self.cols, self.rows), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        top[self.behind] = 0
+        return top
 
     def _pieces(self, mask):
         """Middle lines of the connected pieces of paint: a list of (points, directions)."""

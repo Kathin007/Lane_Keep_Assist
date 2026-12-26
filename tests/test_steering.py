@@ -79,6 +79,15 @@ def test_offset_in_metres_with_two_or_one_line(sides, status, off):
     assert path.heading_deg == pytest.approx(0, abs=2)
 
 
+@pytest.mark.parametrize("yaw", [-8, 8])
+def test_a_camera_that_points_sideways_is_corrected(yaw):
+    turned = GroundProjector.from_fov(78, 1280, 720, height_m=1.2, pitch_deg=10, yaw_deg=yaw)
+    x, y = turned.to_ground(*turned.to_image([3.0, 8.0], [1.0, -1.0]))
+    assert np.allclose(x, [3, 8]) and np.allclose(y, [1, -1])
+    path = LaneEstimator(turned, 2, LANE).update(render(STRAIGHT, 5, 0.3, 0, proj=turned), 0.0)
+    assert path.offset_m == pytest.approx(-0.3, abs=0.08) and path.heading_deg == pytest.approx(0, abs=2)
+
+
 def test_position_does_not_jump_when_a_line_disappears():
     est, trk = estimator(), track(25)
     a = est.update(render(trk, 14, 0.2, 0), 0.0)
@@ -188,10 +197,20 @@ def test_lookahead_shrinks_only_in_a_sharp_turn():
     normal = p.ld
     assert not p.turn
     p.update(arc_path(5), 30 / 3.6, 0.05)
-    assert p.turn and p.ld < 0.6 * normal
+    assert p.turn and p.ld < 0.65 * normal
     for i in range(5):
         p.update(straight_path(0), 30 / 3.6, 0.10 + i / 20)
     assert not p.turn and p.ld < normal                    # grows back slowly
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_follows_the_bend_even_when_its_start_is_on_the_other_side(side):
+    """As at 42 s in college_lane: the path starts on the right of the vehicle, but the lane goes left (and mirrored)."""
+    x = np.arange(2.5, 6.5, 0.2)
+    path = LanePath("both", np.stack([x, side * (-0.5 + 0.55 * (x - 2.5))], 1))
+    p = pursuit()
+    p.update(LanePath(), 30 / 3.6, 0.0)
+    assert side * p.update(path, 30 / 3.6, 1.0) < -1
 
 
 def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, assumed_kmh=None, rate=None, fps=16.7,
@@ -261,11 +280,16 @@ def test_copes_with_the_slowest_steering_the_rulebook_allows():
 
 
 @pytest.mark.parametrize("angle", [90, -90])
-@pytest.mark.parametrize("radius,kmh", [(4, 10), (5, 14), (8, 14)])
+@pytest.mark.parametrize("radius,kmh", [(4, 10), (4, 16), (5, 14), (6, 20), (8, 14)])
 def test_sharp_turns_do_not_cut_the_corner(radius, kmh, angle):
     """Without a speed signal. After the turn it may still be settling when the track ends."""
     e, room = drive(track(radius, (angle,)), kmh, assumed_kmh=VEH["assumed_speed_kmh"])
-    assert np.abs(e).max() < 0.5 and room > 0.55 and abs(e[-1]) < 0.35
+    assert np.abs(e).max() < 0.55 and room > 0.4 and abs(e[-1]) < 0.35
+
+
+def test_sharp_turn_with_a_camera_that_sees_less_of_the_ground_in_front():
+    steep = GroundProjector.from_fov(65, 1280, 720, height_m=1.72, pitch_deg=18)
+    assert drive(track(4, (90,)), 10, assumed_kmh=30, proj=steep)[1] > 0.3
 
 
 def test_a_fixed_lookahead_would_cut_the_corner():

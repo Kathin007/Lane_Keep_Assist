@@ -47,7 +47,8 @@ class VideoSource:
             x0, x1 = min(x0, half), min(x1, half)
         self.box = (y0, y1, x0, x1)
         self.projector = GroundProjector.from_fov(camera["hfov_deg"], x1 - x0, y1 - y0, height_m=camera["height_m"],
-                                                  pitch_deg=camera["pitch_deg"], lateral_offset_m=camera["lateral_offset_m"])
+                                                  pitch_deg=camera["pitch_deg"], lateral_offset_m=camera["lateral_offset_m"],
+                                                  yaw_deg=camera["yaw_deg"])
 
     def read(self):
         if self.realtime:                                        # drop the frames a live camera would have moved past
@@ -83,7 +84,8 @@ class ZedSource:
         conf = self.cam.get_camera_information().camera_configuration
         k, size = conf.calibration_parameters.left_cam, conf.resolution
         self.projector = GroundProjector(k.fx, k.fy, k.cx, k.cy, size.width, size.height, height_m=camera["height_m"],
-                                         pitch_deg=camera["pitch_deg"], lateral_offset_m=camera["lateral_offset_m"])
+                                         pitch_deg=camera["pitch_deg"], lateral_offset_m=camera["lateral_offset_m"],
+                                         yaw_deg=camera["yaw_deg"])
 
     def read(self):
         if self.cam.grab(self.run) != self.sl.ERROR_CODE.SUCCESS:
