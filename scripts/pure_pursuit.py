@@ -82,7 +82,8 @@ class PurePursuit:
         if self.centred:
             if room < c["room_m"] - c["room_hysteresis_m"]:   # the vehicle has drifted: correct at once
                 return False
-            if bow < c["leave_bow_m"] and direction < c["leave_direction_deg"]:
+            if (bow < c["leave_bow_m"] and direction < c["leave_direction_deg"]
+                    and abs(wanted) < c.get("leave_deg", math.inf)):
                 self.since = None
                 return True
             self.since = self.since if self.since is not None else t

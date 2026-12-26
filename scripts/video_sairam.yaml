@@ -44,15 +44,16 @@ straight:                  # when the lane is straight, the wheels stay exactly 
   length_m: 4.5            # the first metres of the path that must be straight
   ahead_m: 9.0             # driving straight ahead this far must keep the tyres clear of both lines
   # CENTRE starts when all of these hold for enter_s
-  bow_m: 0.25              # the path bends away from a straight line by less than this
-  direction_deg: 15.0      # the lane runs parallel to straight ahead within this angle; wide, the camera is held by hand
-  room_m: -0.6             # the person walks close to one line, so a vehicle's tyres would be over it; vehicle.yaml: 0.45
-  enter_deg: 8.0           # wide for the same reason; vehicle.yaml: 0.7
+  bow_m: 0.20              # the path bends away from a straight line by less than this
+  direction_deg: 6.0       # the lane runs parallel to straight ahead within this angle
+  room_m: -0.6             # not used for this video (a person films it); vehicle.yaml: 0.45
+  enter_deg: 0.6           # pure pursuit wants less than this wheel angle
   enter_s: 0.2
-  # CENTRE ends when the lane bends or turns away for leave_s, or at once when the room gets too small
-  leave_bow_m: 0.35
-  leave_direction_deg: 20.0
-  leave_s: 0.2
+  # CENTRE ends when one of these is passed for leave_s, or at once when the room gets too small
+  leave_deg: 0.8           # small, because the bends in this video are gentle: they need only 1 to 2 degrees
+  leave_bow_m: 0.28
+  leave_direction_deg: 12.0
+  leave_s: 0.1
   room_hysteresis_m: 0.10  # too small = this much less than room_m
 
 link:

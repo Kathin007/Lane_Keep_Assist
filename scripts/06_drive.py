@@ -158,15 +158,16 @@ def draw(frame, mask, classes, projector, path, pursuit, angle, ms):
     if pursuit.target:
         u, v = projector.to_image(*pursuit.target)
         cv2.circle(view, (int(u), int(v)), max(4, round(10 * s)), (0, 0, 255), -1, cv2.LINE_AA)
-        bend = f"radius {1 / abs(pursuit.curve):.0f} m {'left' if pursuit.curve > 0 else 'right'}" if abs(pursuit.curve) > 0.01 else "straight"
+        bend = f"bend ahead: radius {1 / abs(pursuit.curve):.0f} m {'left' if pursuit.curve > 0 else 'right'}" if abs(pursuit.curve) > 0.01 else "straight"
         lines.append("lane straight ahead: wheels stay straight" if pursuit.centred else
                      f"{'TURN: look-ahead shortened to' if pursuit.turn else 'look-ahead'} {pursuit.ld:.1f} m   {bend}")
         y = pursuit.target[1]
         lines.append(f"lane centre at the red dot: {abs(y):.1f} m {'left' if y > 0 else 'right'} of straight ahead")
-    for i, text in enumerate(lines):
-        for colour, thick in (((0, 0, 0), 6), ((255, 255, 255), 2)):
-            cv2.putText(view, text, (int(20 * s), int((40 + 38 * i) * s)), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, colour,
-                        max(1, round(thick * s)), cv2.LINE_AA)
+    edge = max(1, round(2 * s))
+    for i, text in enumerate(lines):                             # white on a black edge: the same letters, shifted a little each way
+        x, y = int(20 * s), int((40 + 38 * i) * s)
+        for dx, dy, colour in [(a, b, (0, 0, 0)) for a in (-edge, 0, edge) for b in (-edge, 0, edge)] + [(0, 0, (255, 255, 255))]:
+            cv2.putText(view, text, (x + dx, y + dy), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, colour, max(1, round(2 * s)), cv2.LINE_AA)
     return view
 
 

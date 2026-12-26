@@ -392,3 +392,12 @@ def test_long_straight_is_mostly_centre_and_stays_in_the_lane(start, heading):
     sent = []
     errors, room = drive(trk, 30, start=start, heading=heading, assumed_kmh=30, sent=sent)
     assert np.mean(np.array(sent) == 0.0) > 0.6 and room > 0.25
+
+
+def test_a_gentle_bend_can_end_centre_when_the_limit_is_set():
+    """As in Sairam_lane: bends too gentle for the shape limits, but pure pursuit wants more than leave_deg."""
+    x = 2.0 + 0.25 * np.arange(32)
+    bend = path_from(np.stack([x, 0.4 + 0.04 * (x - 2.0)], 1))
+    ctl = PurePursuit(VEH, CFG["pursuit"], CAM["ahead_of_rear_axle_m"], dict(CFG["straight"], leave_deg=0.8))
+    run(ctl, lane_ahead(), 10)
+    assert ctl.centred and run(ctl, bend, 30, 10)[-1] < -0.8 and not ctl.centred
