@@ -250,7 +250,7 @@ def test_follows_the_bend_even_when_its_start_is_on_the_other_side(side):
 
 
 def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, assumed_kmh=None, rate=None, fps=16.7,
-          proj=PROJ, pursuit_cfg=None):
+          proj=PROJ, pursuit_cfg=None, straight=CFG["straight"], heading=0.0, sent=None):
     """Closed loop: rendered mask -> path -> pure pursuit -> bicycle model without tyre slip.
 
     Returns the distance from the lane centre to the middle of the front axle at every step, and the smallest distance
@@ -259,8 +259,8 @@ def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, 
     v, dt, base, track_w = kmh / 3.6, 0.02, VEH["wheelbase_m"], VEH["track_m"]
     est = LaneEstimator(proj, 2, LANE)
     ctl = PurePursuit(dict(VEH, max_wheel_rate_dps=rate or VEH["max_wheel_rate_dps"]), pursuit_cfg or CFG["pursuit"],
-                      CAM["ahead_of_rear_axle_m"])
-    x, y, h, wheel, cmd, errors, room = 2.0, start, 0.0, 0.0, 0.0, [], HALF
+                      CAM["ahead_of_rear_axle_m"], straight)
+    x, y, h, wheel, cmd, errors, room = 2.0, start, math.radians(heading), 0.0, 0.0, [], HALF
     queue = [0.0] * round(delay / dt)
     every = max(1, round(1 / fps / dt))
     k = at = 0
@@ -270,6 +270,8 @@ def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, 
         if k % every == 0:
             path = est.update(render(trk, fx, fy, h, visible(at * 0.05), proj), k * dt)
             cmd = ctl.update(path, (assumed_kmh or kmh) / 3.6, k * dt, speed_known=assumed_kmh is None)
+            if sent is not None:
+                sent.append(cmd)
         queue.append(cmd)
         wheel += min(max((queue.pop(0) - wheel) / lag, -200), 200) * dt
         h -= v / base * math.tan(math.radians(wheel)) * dt
@@ -332,3 +334,61 @@ def test_a_fixed_lookahead_would_cut_the_corner():
     fixed = dict(CFG["pursuit"], corner_cut_m=1e6)         # never shortened
     trk = track(4, (90,))
     assert drive(trk, 10, assumed_kmh=30, pursuit_cfg=fixed)[1] < 0.0 < drive(trk, 10, assumed_kmh=30)[1]
+
+
+def centred_controller():
+    return PurePursuit(VEH, CFG["pursuit"], CAM["ahead_of_rear_axle_m"], CFG["straight"])
+
+
+def path_from(points, half=1.75):
+    points = np.array(points, float)
+    return LanePath("both", points, np.full((len(points), 2), half))
+
+
+def lane_ahead(offset=0.0, slope=0.0, n=40):
+    x = 2.0 + 0.25 * np.arange(n)
+    return path_from(np.stack([x, offset + slope * (x - 2.0)], 1))
+
+
+def run(ctl, path, frames, start=0):
+    return [ctl.update(path, 5.0, (start + i) / 30) for i in range(frames)]
+
+
+def test_wheels_stay_exactly_straight_on_a_straight_lane():
+    ctl = centred_controller()
+    run(ctl, lane_ahead(0.05), 10)
+    assert ctl.centred and set(run(ctl, lane_ahead(0.3), 60, 10)[20:]) == {0.0}      # a small offset is left alone
+
+
+@pytest.mark.parametrize("offset", [1.0, -1.0])
+def test_centre_ends_at_once_when_the_vehicle_gets_close_to_a_line(offset):
+    ctl = centred_controller()
+    run(ctl, lane_ahead(), 10)
+    angle = run(ctl, lane_ahead(offset), 30, 10)[-1]
+    assert not ctl.centred and np.sign(angle) == -np.sign(offset) and abs(angle) > 1
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_centre_ends_when_the_lane_bends(side):
+    ctl = centred_controller()
+    run(ctl, lane_ahead(), 10)
+    x = 2.0 + 0.25 * np.arange(32)
+    bend = path_from(np.stack([x, side * (x - 2.0) ** 2 / 12], 1))
+    angle = run(ctl, bend, 30, 10)[-1]
+    assert not ctl.centred and np.sign(angle) == -side and abs(angle) > 1
+
+
+def test_one_odd_frame_does_not_end_centre():
+    ctl = centred_controller()
+    run(ctl, lane_ahead(), 10)
+    x = 2.0 + 0.25 * np.arange(20)
+    odd = path_from(np.stack([x, 0.5 * np.sin((x - 2.0) * 1.4)], 1))
+    assert run(ctl, odd, 1, 10) + run(ctl, lane_ahead(), 5, 11) == [0.0] * 6
+
+
+@pytest.mark.parametrize("start,heading", [(0.0, 0.0), (0.5, 0.0), (-0.8, 0.0), (0.0, 3.0)])
+def test_long_straight_is_mostly_centre_and_stays_in_the_lane(start, heading):
+    trk = np.stack([np.arange(0, 170, 0.05), np.zeros(3400), np.zeros(3400)], 1)
+    sent = []
+    errors, room = drive(trk, 30, start=start, heading=heading, assumed_kmh=30, sent=sent)
+    assert np.mean(np.array(sent) == 0.0) > 0.6 and room > 0.25

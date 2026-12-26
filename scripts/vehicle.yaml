@@ -16,6 +16,7 @@ camera:
 vehicle:
   wheelbase_m: 1.336       # REPORT   suspension table: 1336.04 mm (the steering calculation uses 1338 mm)
   track_m: 1.321           # REPORT   1320.8 mm, used by the simulation in test_steering.py
+  tyre_width_m: 0.20       # CONFIRM  not in the report values used so far
   max_wheel_deg: 35.0      # REPORT   inner lock 48.07 deg and outer lock 28.3 deg are 36 deg for a single middle wheel
   max_wheel_rate_dps: 15.0 # CONFIRM  the steer-by-wire target is at least 15 deg/s at the tyre; faster helps in sharp turns
   steering_ratio: 1.0      # CONFIRM  S:<angle> = road-wheel angle x this. Use 5.54 (REPORT) if the message is the
@@ -41,6 +42,21 @@ pursuit:
                            #     ignore the bend; further, it cuts sharp corners
   turn_accel_mps2: 4.0     # without a speed signal: nobody drives a turn faster than this sideways acceleration allows
   smoothing: 0.8           # weight of the newest steering angle, 1.0 = no smoothing
+
+straight:                  # when the lane is straight, the wheels stay exactly straight (CENTRE)
+  length_m: 4.5            # the first metres of the path that must be straight
+  ahead_m: 9.0             # driving straight ahead this far must keep the tyres clear of both lines
+  # CENTRE starts when all of these hold for enter_s
+  bow_m: 0.20              # the path bends away from a straight line by less than this
+  direction_deg: 0.6       # the lane runs parallel to straight ahead within this angle
+  room_m: 0.45             # tyres stay this far from both lines
+  enter_deg: 0.7           # pure pursuit wants less than this wheel angle, so a correction is finished first
+  enter_s: 0.2
+  # CENTRE ends when the lane bends or turns away for leave_s, or at once when the room gets too small
+  leave_bow_m: 0.28
+  leave_direction_deg: 10.0
+  leave_s: 0.1
+  room_hysteresis_m: 0.10  # too small = this much less than room_m
 
 link:
   baud_rate: 115200

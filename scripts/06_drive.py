@@ -34,6 +34,7 @@ from pure_pursuit import PurePursuit
 from steering_link import SteeringLink
 
 HERE = Path(__file__).resolve().parent
+CENTRE_DEG = 0.3      # a wheel angle smaller than this is shown as CENTRE
 
 
 class VideoSource:
@@ -149,14 +150,17 @@ def draw(frame, mask, classes, projector, path, pursuit, angle, ms):
     cv2.polylines(view, [np.stack([u, v], 1).round().astype(np.int32)], False, (255, 255, 0), max(1, round(2 * s)), cv2.LINE_AA)
     if path.ok:
         u, v = projector.to_image(path.points[:, 0], path.points[:, 1])
-        colour = (0, 120, 255) if pursuit.turn else (255, 80, 0)
+        colour = (0, 120, 255) if pursuit.turn and not pursuit.centred else (255, 80, 0)
         cv2.polylines(view, [np.stack([u, v], 1).round().astype(np.int32)], False, colour, max(2, round(5 * s)), cv2.LINE_AA)
-    lines = [f"lane {path.status.upper()}   steer {abs(angle):.1f} deg {'RIGHT' if angle > 0 else 'LEFT'}   latency {ms:.0f} ms"]
+    side = "CENTRE" if abs(angle) < CENTRE_DEG else "RIGHT" if angle > 0 else "LEFT"
+    seen = {"left": "left line seen", "right": "right line seen", "held": "lane from memory", "lost": "NO LANE"}
+    lines = [f"steer {abs(angle):.1f} deg {side}   {seen.get(path.status, 'both lines seen')}   latency {ms:.0f} ms"]
     if pursuit.target:
         u, v = projector.to_image(*pursuit.target)
         cv2.circle(view, (int(u), int(v)), max(4, round(10 * s)), (0, 0, 255), -1, cv2.LINE_AA)
         bend = f"radius {1 / abs(pursuit.curve):.0f} m {'left' if pursuit.curve > 0 else 'right'}" if abs(pursuit.curve) > 0.01 else "straight"
-        lines.append(f"{'TURN: look-ahead shortened to' if pursuit.turn else 'look-ahead'} {pursuit.ld:.1f} m   {bend}")
+        lines.append("lane straight ahead: wheels stay straight" if pursuit.centred else
+                     f"{'TURN: look-ahead shortened to' if pursuit.turn else 'look-ahead'} {pursuit.ld:.1f} m   {bend}")
         y = pursuit.target[1]
         lines.append(f"lane centre at the red dot: {abs(y):.1f} m {'left' if y > 0 else 'right'} of straight ahead")
     for i, text in enumerate(lines):
@@ -197,7 +201,8 @@ def play_smooth(source, net, classes, estimator, pursuit, speed, max_frames):
                 path = estimator.update(mask, done)
                 angle = pursuit.update(path, speed, done)
                 ms = 1000 * (time.monotonic() - t0)
-                state = SimpleNamespace(turn=pursuit.turn, target=pursuit.target, ld=pursuit.ld, curve=pursuit.curve)
+                state = SimpleNamespace(turn=pursuit.turn, target=pursuit.target, ld=pursuit.ld, curve=pursuit.curve,
+                                        centred=pursuit.centred)
                 with lock:
                     results.append((done, mask, path, state, angle, ms))
                 times.append(ms)
@@ -283,7 +288,7 @@ def main():
     cam, veh = cfg["camera"], cfg["vehicle"]
     source = ZedSource(cam) if a.zed else VideoSource(a.video, cam, a.zed_left, a.realtime)
     estimator = LaneEstimator(source.projector, classes.index("lane"), cfg["lane"])
-    pursuit = PurePursuit(veh, cfg["pursuit"], cam["ahead_of_rear_axle_m"])
+    pursuit = PurePursuit(veh, cfg["pursuit"], cam["ahead_of_rear_axle_m"], cfg.get("straight"))
     speed = veh["assumed_speed_kmh"] / 3.6                       # replace with the measured speed once it is connected
     if a.smooth:
         play_smooth(source, net, classes, estimator, pursuit, speed, a.max_frames)

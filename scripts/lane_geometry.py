@@ -66,6 +66,7 @@ class GroundProjector:
 class LanePath:
     status: str = "lost"                    # "both", "left", "right" (only that line seen), "held" or "lost"
     points: Optional[np.ndarray] = None     # lane centre, one row (x, y) every STEP_M metres, nearest first
+    sides: Optional[np.ndarray] = None      # distance from each point to the left and the right line, metres
 
     @property
     def ok(self):
@@ -86,6 +87,22 @@ class LanePath:
             return float("nan")
         x, y = self.points[0]
         return float(y - x * math.tan(math.radians(max(-60.0, min(60.0, self.heading_deg)))))
+
+    def shape(self, length_m):
+        """(bow, direction) of the first length_m of the path: how far it bends away from a straight line, in metres, and
+        where that straight line points compared with straight ahead, in degrees, + = left. None if the path is too short."""
+        p = self.points[: round(length_m / STEP_M) + 1]
+        if len(p) < round(2.0 / STEP_M):
+            return None
+        d = p - p[0]
+        c = d[-1] / max(np.hypot(*d[-1]), 1e-6)
+        return float(np.abs(c[0] * d[:, 1] - c[1] * d[:, 0]).max()), math.degrees(math.atan2(c[1], c[0]))
+
+    def room(self, distance_m, half_vehicle_m):
+        """Smallest gap between the tyres and a line if the vehicle drives straight ahead for distance_m."""
+        near = self.points[:, 0] <= max(distance_m, self.points[0, 0])
+        y, gap = self.points[near, 1], self.sides[near]
+        return float(min((gap[:, 0] + y).min(), (gap[:, 1] - y).min()) - half_vehicle_m)
 
     def curvature(self, window_m=3.0):
         """Sharpest bend of the seen path in 1/m, + = left. Change of direction between two neighbouring window_m/2 chords."""
@@ -194,9 +211,9 @@ class LaneEstimator:
 
     # ---- pieces -> centre path --------------------------------------------------------------------------------------
     def _walk(self, sides, start, heading):
-        """Walk along the lane. Returns the centre points and which lines supported them."""
+        """Walk along the lane. Returns the centre points, their distance to both lines and which lines supported them."""
         p, h = np.array(start, float), np.array(heading, float)
-        path, both, used, blind, seen = [], [], {1: 0, -1: 0}, 0.0, 0
+        path, both, gaps, used, blind, seen = [], [], [], {1: 0, -1: 0}, 0.0, 0
         for _ in range(round(2 * self.cfg["max_range_m"] / STEP_M)):
             p = p + STEP_M * h
             found = {}
@@ -214,7 +231,7 @@ class LaneEstimator:
                 along = np.array([out[1], -out[0]]) * s              # driving direction with this line on side s
                 centre = pts[i] - out * self.half
                 if along @ h > -0.2 and (centre - p) @ h > -0.5 * STEP_M:     # never step backwards at the end of a line
-                    found[s] = (d, centre, along)
+                    found[s] = (d, centre, along, pts[i], out)
             if len(found) == 2 and abs(found[1][0] + found[-1][0] - 2 * self.half) > self.cfg["width_tolerance"] * 2 * self.half:
                 best = min(found, key=lambda s: abs(found[s][0] - self.half))      # wrong spacing: believe the likelier one
                 found = {best: found[best]}
@@ -233,7 +250,8 @@ class LaneEstimator:
             if found or path:
                 path.append(p.copy())
                 both.append(len(found) == 2)
-        path = np.array(path[:seen])
+                gaps.append([abs((found[s][3] - p) @ found[s][4]) if s in found else self.half for s in (1, -1)])
+        path, gaps = np.array(path[:seen]), np.array(gaps[:seen])
         # The nearest metres often show one line only. If that line flares out there more sharply than any lane we could
         # drive, it is not a bend: start the path where both lines are seen.
         k = both.index(True) if True in both else 0
@@ -241,10 +259,10 @@ class LaneEstimator:
             d = np.diff(path[: k + 5], axis=0)
             a = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
             if np.abs(a[4:] - a[:-4]).max(initial=0) > math.radians(self.FLARE_DEG):
-                path, seen = path[k:], seen - k
+                path, gaps, seen = path[k:], gaps[k:], seen - k
         for _ in range(2 if seen > 2 else 0):                        # take out the small steps left by the top view's cells
             path[1:-1] = (path[:-2] + 2 * path[1:-1] + path[2:]) / 4
-        return path, used
+        return path, gaps, used
 
     def _measure(self, mask):
         pieces = self._pieces(mask)
@@ -265,11 +283,11 @@ class LaneEstimator:
             sides = self._sides(pieces, guide)
             if not sides:
                 break
-            pts, used = self._walk(sides, (0.0, 0.0), (1.0, 0.0))
+            pts, gaps, used = self._walk(sides, (0.0, 0.0), (1.0, 0.0))
             if len(pts) * STEP_M < 1.0 or (path is not None and len(pts) < len(path.points) / 2):
                 break
             status = "both" if min(used.values()) > 0.2 * len(pts) else "left" if used[1] > used[-1] else "right"
-            path = LanePath(status, pts)
+            path = LanePath(status, pts, gaps)
             guide = pts
         return path
 
@@ -279,7 +297,7 @@ class LaneEstimator:
         new = self._measure(mask)
         if new is None or (self.last.ok and self._jump(new) > self.cfg["max_jump_m"]):     # nothing seen, or not credible
             if self.last.ok and t - self.last_t <= self.cfg["hold_s"]:
-                return LanePath("held", self.last.points)
+                return LanePath("held", self.last.points, self.last.sides)
             self.last, self.last_t = LanePath(), None
             return self.last
         self.last, self.last_t = new, t
