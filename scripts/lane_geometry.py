@@ -1,10 +1,11 @@
 """
 lane_geometry.py - from the network's class mask to a lane centre path in metres.
 
-  1. Every painted-line pixel run in the mask is projected onto a flat ground plane (GroundProjector).
+  1. The painted-line pixels are seen from above: the mask is projected onto a flat ground plane.
   2. Connected pieces of paint are assigned to the left or right line, using the previous path as a guide.
-  3. Each line is shifted sideways by half a lane width, so both describe the lane centre, and one curve is fitted.
-     With one line missing the other one still gives the centre. This is the one-line fallback idea from
+  3. The path is walked forward in small steps, always half a lane width from the nearest paint of each line. It is a
+     chain of points, not a formula y(x), so it can follow a 90 degree turn or more.
+     With one line missing the other one is enough. This is the one-line fallback idea from
      https://github.com/tsiggi/LaneAssist (Christos-Alexandros Tsingiropoulos, "VROOM - BFMC 2023 Competition
      Project"), written here in metres instead of fixed pixel shifts. No code was copied.
   4. If nothing usable is seen, or the path jumps further than a vehicle can move, the last path is held for hold_s
@@ -60,124 +61,197 @@ class GroundProjector:
 @dataclass
 class LanePath:
     status: str = "lost"                    # "both", "left", "right" (only that line seen), "held" or "lost"
-    coef: Optional[np.ndarray] = None       # y = coef[0] x^2 + coef[1] x + coef[2]
-    x_min: float = 0.0                      # range the paint actually covered
-    x_max: float = 0.0
+    points: Optional[np.ndarray] = None     # lane centre, one row (x, y) every STEP_M metres, nearest first
 
     @property
     def ok(self):
-        return self.coef is not None
-
-    @property
-    def offset_m(self):
-        """Lane centre relative to the camera position: + = the lane centre is to the left."""
-        return float(self.coef[2]) if self.ok else float("nan")
+        return self.points is not None
 
     @property
     def heading_deg(self):
-        return math.degrees(math.atan(self.coef[1])) if self.ok else float("nan")
+        """Direction of the lane at the nearest seen point: + = the lane points to the left."""
+        if not self.ok:
+            return float("nan")
+        d = self.points[min(4, len(self.points) - 1)] - self.points[0]
+        return math.degrees(math.atan2(d[1], d[0]))
+
+    @property
+    def offset_m(self):
+        """Lane centre beside the camera, continued straight back from the seen path: + = the centre is to the left."""
+        if not self.ok:
+            return float("nan")
+        x, y = self.points[0]
+        return float(y - x * math.tan(math.radians(max(-60.0, min(60.0, self.heading_deg)))))
+
+    def curvature(self, window_m=3.0):
+        """Sharpest bend of the seen path in 1/m, + = left. Change of direction between two neighbouring window_m/2 chords."""
+        if not self.ok:
+            return 0.0
+        k = max(2, round(window_m / 2 / STEP_M))
+        if len(self.points) < 2 * k + 1:
+            return 0.0
+        d = self.points[k:] - self.points[:-k]
+        a = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        bend = (a[k:] - a[:-k]) / (k * STEP_M)
+        return float(bend[np.argmax(np.abs(bend))])
 
 
-def _fit(x, y):
-    """Curve through the points, every half metre of road counting the same (near paint has far more pixels)."""
-    _, inv, cnt = np.unique(np.floor(x / 0.5), return_inverse=True, return_counts=True)
-    w = np.sqrt(1.0 / cnt[inv])
-    span = x.max() - x.min()
-    deg = 2 if span >= 4.0 else 1
-    coef = np.polyfit(x, y, deg, w=w)
-    return np.r_[np.zeros(2 - deg), coef]
+STEP_M = 0.25
+
+
+def _nearest(points, p):
+    """Index of the row of points closest to p, and the distance."""
+    d = np.hypot(points[:, 0] - p[0], points[:, 1] - p[1])
+    i = int(np.argmin(d))
+    return i, float(d[i])
 
 
 class LaneEstimator:
-    MIN_POINTS, MIN_SPAN_M, NEAR_M = 6, 1.0, 2.0
+    CELL_M, SIDE_M = 0.05, 7.0              # top view: cell size, and how far it reaches to each side
+    MIN_LENGTH_M = 0.7                      # shorter pieces of paint are ignored
 
     def __init__(self, projector, lane_id, cfg):
         self.cam, self.lane_id, self.cfg = projector, lane_id, cfg
         self.half = cfg["width_m"] / 2
         self.last, self.last_t = LanePath(), None
+        self.rows = round((cfg["max_range_m"] - cfg["min_range_m"]) / self.CELL_M)
+        self.cols = round(2 * self.SIDE_M / self.CELL_M)
+        self.warp, self.warp_size = None, None
 
     # ---- mask -> pieces of paint in metres ------------------------------------------------------------------------
+    def _top_view(self, mask):
+        """Lane pixels from above. Row = distance ahead, column = distance to the left."""
+        if self.warp_size != mask.shape:
+            cam = self.cam.resized(mask.shape[1], mask.shape[0])
+            cells = np.float32([[0, 0], [self.cols, 0], [self.cols, self.rows], [0, self.rows]])
+            u, v = cam.to_image(self.cfg["min_range_m"] + cells[:, 1] * self.CELL_M, cells[:, 0] * self.CELL_M - self.SIDE_M)
+            self.warp = cv2.getPerspectiveTransform(cells, np.float32(np.stack([u, v], 1)))
+            self.warp_size = mask.shape
+        paint = (mask == self.lane_id).astype(np.uint8)
+        return cv2.warpPerspective(paint, self.warp, (self.cols, self.rows), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+
     def _pieces(self, mask):
-        h, w = mask.shape
-        cam = self.cam.resized(w, h)
-        n, lab = cv2.connectedComponents((mask == self.lane_id).astype(np.uint8), connectivity=8)
-        pts = [[] for _ in range(n)]
-        for v in range(0, h, 2):
-            row = lab[v]
-            edge = np.flatnonzero(np.diff(row)) + 1
-            for s, e in zip(np.r_[0, edge], np.r_[edge, w]):
-                if row[s]:
-                    pts[row[s]].append(((s + e - 1) / 2, v))
+        """Middle lines of the connected pieces of paint: a list of (points, directions)."""
+        top = self._top_view(mask)
+        n, lab, box, _ = cv2.connectedComponentsWithStats(cv2.dilate(top, np.ones((5, 5), np.uint8)))
+        dist = cv2.distanceTransform(cv2.copyMakeBorder(top, 1, 1, 1, 1, cv2.BORDER_REPLICATE), cv2.DIST_L2, 3)[1:-1, 1:-1]
+        ridge = (top > 0) & (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8)) - 0.01)
+        r, c = np.nonzero(ridge)
+        ids = lab[r, c]
+        xy = np.stack([self.cfg["min_range_m"] + (r + 0.5) * self.CELL_M, (c + 0.5) * self.CELL_M - self.SIDE_M], 1)
         out = []
-        for p in pts:
-            if len(p) < self.MIN_POINTS:
+        for k in range(1, n):
+            if math.hypot(box[k, cv2.CC_STAT_WIDTH], box[k, cv2.CC_STAT_HEIGHT]) * self.CELL_M < self.MIN_LENGTH_M:
                 continue
-            u, v = np.array(p, float).T
-            x, y = cam.to_ground(u, v)
-            keep = (x >= self.cfg["min_range_m"]) & (x <= self.cfg["max_range_m"])
-            x, y = x[keep], y[keep]
-            if len(x) >= self.MIN_POINTS and x.max() - x.min() >= self.MIN_SPAN_M:
-                out.append((x, y))
+            p = xy[ids == k]
+            if len(p) >= 5:
+                out.append(self._smooth(p))
         return out
 
-    def _sides(self, pieces):
-        """Assign each piece to the line it lies closest to, judged by its near end."""
-        guide = self.last.coef if self.last.ok else np.zeros(3)
-        sides = {1: [], -1: []}
-        for x, y in pieces:
-            near = x <= x.min() + self.NEAR_M
-            d = float(np.median(y[near] - np.polyval(guide, x[near])))
-            side = 1 if d > 0 else -1
-            if abs(abs(d) - self.half) < 0.8 * self.half:
-                sides[side].append((x, y))
-        return {s: tuple(np.concatenate(a) for a in zip(*p)) for s, p in sides.items() if p}
+    @staticmethod
+    def _smooth(p):
+        """Each point moved to the middle of its neighbours within half a metre, and the line's unit direction there."""
+        d = p[None] - p[:, None]
+        near = (np.einsum("ijk,ijk->ij", d, d) < 0.25).astype(float)
+        n = near.sum(1)
+        mean = np.einsum("ij,ijk->ik", near, d) / n[:, None]
+        cov = np.einsum("ij,ijk,ijl->ikl", near, d, d) / n[:, None, None] - mean[:, :, None] * mean[:, None, :]
+        a = 0.5 * np.arctan2(2 * cov[:, 0, 1], cov[:, 0, 0] - cov[:, 1, 1])
+        return p + mean, np.stack([np.cos(a), np.sin(a)], 1)
 
-    def _to_centre(self, side, x, y):
-        """Shift a line by half a lane at right angles to its own direction."""
-        c = _fit(x, y)
-        slope = 2 * c[0] * x + c[1]
-        n = np.sqrt(1 + slope ** 2)
-        return x + side * self.half * slope / n, y - side * self.half / n
+    def _sides(self, pieces, guide):
+        """Assign each piece to the left (1) or right (-1) line, judged by its end nearest to the vehicle."""
+        ahead = guide[-1] - guide[max(0, len(guide) - 5)]
+        ahead = ahead / max(np.hypot(*ahead), 1e-6)
+        guide = np.vstack([guide, guide[-1] + ahead * np.arange(STEP_M, 3.0, STEP_M)[:, None]])
+        along = np.gradient(guide, axis=0)
+        sides = {1: [], -1: []}
+        for p, d in pieces:
+            i = np.argmin(np.hypot(p[:, None, 0] - guide[None, :, 0], p[:, None, 1] - guide[None, :, 1]), 1)
+            near = i <= i.min() + round(1.5 / STEP_M)
+            v = p[near] - guide[i[near]]
+            t = along[i[near]]
+            off = float(np.median((t[:, 0] * v[:, 1] - t[:, 1] * v[:, 0]) / np.hypot(t[:, 0], t[:, 1])))
+            if abs(abs(off) - self.half) < 0.8 * self.half:
+                sides[1 if off > 0 else -1].append((p, d))
+        return {s: tuple(np.concatenate(a) for a in zip(*v)) for s, v in sides.items() if v}
+
+    # ---- pieces -> centre path --------------------------------------------------------------------------------------
+    def _walk(self, sides, start, heading):
+        """Walk along the lane. Returns the centre points and which lines supported them."""
+        p, h = np.array(start, float), np.array(heading, float)
+        path, used, blind, seen = [], {1: 0, -1: 0}, 0.0, 0
+        for _ in range(round(2 * self.cfg["max_range_m"] / STEP_M)):
+            p = p + STEP_M * h
+            found = {}
+            for s, (pts, dirs) in sides.items():
+                i, d = _nearest(pts, p)
+                if not 0.4 * self.half < d < 1.6 * self.half:
+                    continue
+                to = (pts[i] - p) / d
+                if abs(to @ dirs[i]) > 0.35:                         # not beside the line but past its end
+                    continue
+                out = np.array([-dirs[i][1], dirs[i][0]])            # at right angles to the line, away from the lane
+                out = out if out @ to > 0 else -out
+                along = np.array([out[1], -out[0]]) * s              # driving direction with this line on side s
+                centre = pts[i] - out * self.half
+                if along @ h > -0.2 and (centre - p) @ h > -0.5 * STEP_M:     # never step backwards at the end of a line
+                    found[s] = (d, centre, along)
+            if len(found) == 2 and abs(found[1][0] + found[-1][0] - 2 * self.half) > self.cfg["width_tolerance"] * 2 * self.half:
+                best = min(found, key=lambda s: abs(found[s][0] - self.half))      # wrong spacing: believe the likelier one
+                found = {best: found[best]}
+            if found:
+                centre = np.mean([f[1] for f in found.values()], 0)
+                h = h + np.mean([f[2] for f in found.values()], 0)
+                h /= np.hypot(*h)
+                p = p + (0.6 if path else 1.0) * (centre - p)
+                for s in found:
+                    used[s] += 1
+                blind, seen = 0.0, len(path) + 1
+            elif path:
+                blind += STEP_M
+                if blind > self.cfg["max_gap_m"]:
+                    break
+            if found or path:
+                path.append(p.copy())
+        path = np.array(path[:seen])
+        for _ in range(2 if seen > 2 else 0):                        # take out the small steps left by the top view's cells
+            path[1:-1] = (path[:-2] + 2 * path[1:-1] + path[2:]) / 4
+        return path, used
+
+    def _measure(self, mask):
+        pieces = self._pieces(mask)
+        if not pieces:
+            return None
+        guide = self.last.points if self.last.ok else np.stack([np.arange(0, 4, STEP_M), np.zeros(round(4 / STEP_M))], 1)
+        path = None
+        for _ in range(2):                                           # second pass: far pieces judged by the new path
+            sides = self._sides(pieces, guide)
+            if not sides:
+                break
+            pts, used = self._walk(sides, (0.0, 0.0), (1.0, 0.0))
+            if len(pts) * STEP_M < 1.0:
+                break
+            status = "both" if min(used.values()) > 0.2 * len(pts) else "left" if used[1] > used[-1] else "right"
+            path = LanePath(status, pts)
+            guide = pts
+        return path
 
     # ---- one frame ------------------------------------------------------------------------------------------------
     def update(self, mask, t):
         """mask: class indices, any size. t: time of the frame in seconds."""
         new = self._measure(mask)
         if new is None or (self.last.ok and self._jump(new) > self.cfg["max_jump_m"]):     # nothing seen, or not credible
-            if self.last.ok and self.last_t is not None and t - self.last_t <= self.cfg["hold_s"]:
-                return LanePath("held", self.last.coef, self.last.x_min, self.last.x_max)
+            if self.last.ok and t - self.last_t <= self.cfg["hold_s"]:
+                return LanePath("held", self.last.points)
             self.last, self.last_t = LanePath(), None
             return self.last
-        if self.last.ok:
-            a = self.cfg["smoothing"]
-            new.coef = a * new.coef + (1 - a) * self.last.coef
         self.last, self.last_t = new, t
         return new
 
     def _jump(self, new):
-        """Largest sideways change of the path since the last good frame, over the distance we steer on."""
-        x = np.linspace(2.0, 6.0, 5)
-        return float(np.abs(np.polyval(new.coef, x) - np.polyval(self.last.coef, x)).max())
-
-    def _measure(self, mask):
-        sides = self._sides(self._pieces(mask))
-        if not sides:
-            return None
-        centre = {s: self._to_centre(s, *p) for s, p in sides.items()}
-        if len(centre) == 2 and not self._plausible(centre):
-            ref = self.last.coef if self.last.ok else np.zeros(3)     # keep the line that fits the previous path
-            err = {s: np.median(np.abs(y - np.polyval(ref, x))) for s, (x, y) in centre.items()}
-            centre = {s: centre[s] for s in [min(err, key=err.get)]}
-        x, y = (np.concatenate(a) for a in zip(*centre.values()))
-        status = "both" if len(centre) == 2 else "left" if 1 in centre else "right"
-        return LanePath(status, _fit(x, y), float(x.min()), float(x.max()))
-
-    def _plausible(self, centre):
-        """Both lines must point at about the same centre, which means they are about one lane width apart."""
-        (xl, yl), (xr, yr) = centre[1], centre[-1]
-        lo, hi = max(xl.min(), xr.min()), min(xl.max(), xr.max())
-        if hi <= lo:
-            lo = hi = (lo + hi) / 2
-        grid = np.linspace(lo, hi, 5)
-        gap = np.polyval(_fit(xl, yl), grid) - np.polyval(_fit(xr, yr), grid)
-        return float(np.abs(gap).max()) < self.cfg["width_tolerance"] * self.cfg["width_m"]
+        """Typical sideways change of the path since the last good frame, over the first metres."""
+        old, p = self.last.points, new.points[: round(4.0 / STEP_M)]
+        d = np.array([_nearest(old, q)[1] for q in p])
+        d = d[: max(1, min(len(d), len(old)))]
+        return float(np.median(d))

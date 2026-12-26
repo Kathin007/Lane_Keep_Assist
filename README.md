@@ -124,16 +124,16 @@ flowchart LR
 ```
 
 - [`lane_geometry.py`](scripts/lane_geometry.py) projects the lane pixels onto the ground. If only one line is visible, the centre is that line shifted by half a lane width.
-- [`pure_pursuit.py`](scripts/pure_pursuit.py) aims at a point on the path ahead and gets the wheel angle from the wheelbase. It looks further ahead at higher speed.
+- [`pure_pursuit.py`](scripts/pure_pursuit.py) aims at a point on the path ahead and gets the wheel angle from the wheelbase. It looks further ahead on a straight and shortens the look-ahead when the lane itself bends, so that it does not cut the corner.
 - [`steering_link.py`](scripts/steering_link.py) sends `S:<angle>` 50 times a second. `+` means steer right.
 
 ```bash
-python scripts/06_drive.py --video my_video.mp4 --out drive.mp4    # shows the path and angle, sends nothing
-python -m pytest tests                                             # includes a simulated drive through the rulebook turns
+python scripts/06_drive.py --weights weights/best.pt --video my_video.mp4 --show    # shows the path and angle, sends nothing
+python -m pytest tests    # includes simulated drives through the rulebook turns and sharp 90 degree turns
 ```
 
 > [!WARNING]
-> The values in [`config/vehicle.yaml`](config/vehicle.yaml) marked `CONFIRM` are placeholders. Distances and steering angles are wrong until they are measured, and `--port` refuses to send commands until `confirmed` is `true`. Do the first test with the wheels off the ground, and check that a positive angle turns them right. This has not run on a Jetson, a live ZED camera or the vehicle yet.
+> The values in [`scripts/vehicle.yaml`](scripts/vehicle.yaml) marked `CONFIRM` are placeholders. Distances and steering angles are wrong until they are measured, and `--port` refuses to send commands until `confirmed` is `true`. Do the first test with the wheels off the ground, and check that a positive angle turns them right. This has not run on a Jetson, a live ZED camera or the vehicle yet.
 
 The one-line fallback idea comes from [tsiggi/LaneAssist](https://github.com/tsiggi/LaneAssist): "VROOM - BFMC 2023 Competition Project", contributed by Christos-Alexandros Tsingiropoulos.
 
@@ -210,8 +210,7 @@ This picks the frames the model is least sure about and writes draft labels to `
 
 ```
 Lane_Keep_Assist/
-├── scripts/          the pipeline steps, steering and shared helpers
-├── config/           vehicle and camera values
+├── scripts/          the pipeline steps, steering, vehicle values and shared helpers
 ├── tests/            steering tests
 ├── weights/          trained model (best.pt), its settings and training log
 ├── docs/images/      pictures used in this README

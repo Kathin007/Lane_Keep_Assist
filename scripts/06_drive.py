@@ -1,12 +1,18 @@
 """
-06_drive.py - perception + steering: camera -> mask -> lane path in metres -> pure pursuit -> S:<angle>
+06_drive.py - perception + steering: camera -> mask -> lane path in metres -> adaptive pure pursuit -> S:<angle>
 
-  python scripts/06_drive.py --video my_video.mp4 --out drive.mp4       (watch what it would steer, sends nothing)
-  python scripts/06_drive.py --zed --show                               (live ZED 2i, sends nothing)
-  python scripts/06_drive.py --zed --port /dev/ttyUSB0                  (live, STEERS THE VEHICLE)
+  python 06_drive.py --weights runs/run1/best.pt --video clip.mp4 --show           (watch what it would steer)
+  python 06_drive.py --weights runs/run1/best.pt --video clip.mp4 --show --realtime (skip frames like a live camera)
+  python 06_drive.py --weights runs/run1/best.pt --video clip.mp4 --out drive.mp4 --log drive.csv
+  python 06_drive.py --weights runs/run1/best.pt --zed --show                      (live ZED 2i, sends nothing)
+  python 06_drive.py --weights runs/run1/best.pt --zed --port /dev/ttyUSB0         (live, STEERS THE VEHICLE)
 
-Vehicle and camera values are in config/vehicle.yaml. --port is refused until they are marked as confirmed there.
---log file.csv writes one line per frame. Wheel angles are in degrees at the road wheels, + = right.
+In the window: q or Esc = stop, space = pause. Vehicle and camera values are in vehicle.yaml next to this script.
+--port is refused until they are marked as confirmed there. Wheel angles are at the road wheels, + = right.
+
+Latency is the time from having the picture to having the steering angle. It does not include the camera itself, the
+serial link or the drawing. On a computer without an NVIDIA GPU, "pip install openvino" makes the network much faster;
+it is used automatically when installed. The masks are the same apart from rounding.
 """
 import argparse
 import csv
@@ -23,18 +29,18 @@ from lane_geometry import GroundProjector, LaneEstimator
 from pure_pursuit import PurePursuit
 from steering_link import SteeringLink
 
-ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
 
 
 class VideoSource:
     """Frames and their time stamps from a file. Black bars are cut off as in 05_predict.py."""
 
-    def __init__(self, path, camera, zed_left):
+    def __init__(self, path, camera, zed_left, realtime):
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise SystemExit(f"cannot open {path}")
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
-        self.zed_left, self.n = zed_left, 0
+        self.zed_left, self.realtime, self.n, self.start = zed_left, realtime, 0, None
         y0, y1, x0, x1 = content_box_from_video(self.cap)
         if zed_left:
             half = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) // 2
@@ -44,6 +50,11 @@ class VideoSource:
                                                   pitch_deg=camera["pitch_deg"], lateral_offset_m=camera["lateral_offset_m"])
 
     def read(self):
+        if self.realtime:                                        # drop the frames a live camera would have moved past
+            self.start = self.start or time.monotonic()
+            while (self.n + 1) / self.fps < time.monotonic() - self.start and self.cap.grab():
+                self.n += 1
+            time.sleep(max(0.0, self.n / self.fps - (time.monotonic() - self.start)))
         ok, f = self.cap.read()
         if not ok:
             return None, 0.0
@@ -84,30 +95,65 @@ class ZedSource:
         self.cam.close()
 
 
-@torch.no_grad()
-def predict_mask(model, bgr, cfg, dev):
-    x = torch.from_numpy(to_tensor_image(bgr, cfg["width"], cfg["height"]))[None].to(dev)
-    return model(x).argmax(1)[0].cpu().numpy().astype(np.uint8)
+class Network:
+    """The trained network: PyTorch on an NVIDIA GPU, else OpenVINO when it is installed, else PyTorch."""
+
+    def __init__(self, weights, engine):
+        self.dev = pick_device()
+        self.model, self.cfg = load_model(weights, self.dev)
+        self.name, self.ov = f"torch {self.dev}", None
+        if engine == "openvino" or (engine == "auto" and self.dev == "cpu"):
+            try:
+                import openvino
+                example = torch.zeros(1, 3, self.cfg["height"], self.cfg["width"])
+                converted = openvino.convert_model(torch.export.export(self.model.to("cpu"), (example,)))
+                self.ov = openvino.Core().compile_model(converted, "CPU", {"PERFORMANCE_HINT": "LATENCY"})
+                self.name = "openvino cpu"
+            except Exception as e:
+                if engine == "openvino":
+                    raise SystemExit(f"OpenVINO cannot be used: {e}")
+                print(f"running on PyTorch, which is slower: OpenVINO cannot be used ({type(e).__name__}: {str(e)[:80]})")
+                self.model.to(self.dev)
+        for _ in range(3):                                       # the first runs are slow: do them before driving
+            self.mask(np.zeros((self.cfg["height"], self.cfg["width"], 3), np.uint8))
+
+    @torch.no_grad()
+    def mask(self, bgr):
+        x = to_tensor_image(bgr, self.cfg["width"], self.cfg["height"])[None]
+        if self.ov is not None:
+            return self.ov([x])[0][0].argmax(0).astype(np.uint8)
+        return self.model(torch.from_numpy(x).to(self.dev)).argmax(1)[0].cpu().numpy().astype(np.uint8)
 
 
-def draw(frame, mask, classes, projector, path, pursuit, angle):
+def draw(frame, mask, classes, projector, path, pursuit, angle, ms):
     big = cv2.resize(mask, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
     view = overlay(frame, big, classes)
+    s = frame.shape[1] / 1280
     if path.ok:
-        x = np.linspace(max(path.x_min, 0.5), path.x_max, 40)
-        u, v = projector.to_image(x, np.polyval(path.coef, x))
-        cv2.polylines(view, [np.stack([u, v], 1).round().astype(np.int32)], False, (255, 80, 0), 4, cv2.LINE_AA)
+        u, v = projector.to_image(path.points[:, 0], path.points[:, 1])
+        colour = (0, 120, 255) if pursuit.turn else (255, 80, 0)
+        cv2.polylines(view, [np.stack([u, v], 1).round().astype(np.int32)], False, colour, max(2, round(5 * s)), cv2.LINE_AA)
+    lines = [f"lane {path.status.upper()}   steer {abs(angle):.1f} deg {'RIGHT' if angle > 0 else 'LEFT'}   latency {ms:.0f} ms"]
     if pursuit.target:
         u, v = projector.to_image(*pursuit.target)
-        cv2.circle(view, (int(u), int(v)), 9, (0, 0, 255), -1, cv2.LINE_AA)
-    text = f"lane {path.status.upper()}   steer {abs(angle):.1f} deg {'RIGHT' if angle > 0 else 'LEFT'}"
-    if path.ok:
-        text += f"   centre {abs(path.offset_m):.2f} m {'left' if path.offset_m > 0 else 'right'}"
-    s = frame.shape[1] / 1280
-    for colour, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
-        cv2.putText(view, text, (int(20 * s), int(40 * s)), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, colour,
-                    max(1, round(thick * s)), cv2.LINE_AA)
+        cv2.circle(view, (int(u), int(v)), max(4, round(10 * s)), (0, 0, 255), -1, cv2.LINE_AA)
+        bend = f"radius {1 / abs(pursuit.curve):.0f} m {'left' if pursuit.curve > 0 else 'right'}" if abs(pursuit.curve) > 0.01 else "straight"
+        lines.append(f"{'TURN: look-ahead shortened to' if pursuit.turn else 'look-ahead'} {pursuit.ld:.1f} m   {bend}")
+    for i, text in enumerate(lines):
+        for colour, thick in (((0, 0, 0), 6), ((255, 255, 255), 2)):
+            cv2.putText(view, text, (int(20 * s), int((40 + 38 * i) * s)), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, colour,
+                        max(1, round(thick * s)), cv2.LINE_AA)
     return view
+
+
+def show(view):
+    """Live window. Returns False when the user asks to stop."""
+    cv2.imshow("Lane Keep Assist  (q = quit, space = pause)", view)
+    key = cv2.waitKey(1) & 0xFF
+    while key == ord(" "):
+        key = cv2.waitKey(50) & 0xFF
+        key = ord(" ") if key == 255 else 0 if key == ord(" ") else key
+    return key not in (ord("q"), 27)
 
 
 def main():
@@ -115,8 +161,10 @@ def main():
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--video"); src.add_argument("--zed", action="store_true")
     ap.add_argument("--zed-left", action="store_true", help="the video is a ZED side-by-side recording")
-    ap.add_argument("--weights", default=str(ROOT / "weights" / "best.pt"))
-    ap.add_argument("--config", default=str(ROOT / "config" / "vehicle.yaml"))
+    ap.add_argument("--weights", required=True)
+    ap.add_argument("--config", default=str(HERE / "vehicle.yaml"))
+    ap.add_argument("--engine", choices=("auto", "torch", "openvino"), default="auto")
+    ap.add_argument("--realtime", action="store_true", help="video: skip frames to keep up with the clock, like a live camera")
     ap.add_argument("--port", help="serial port of the steering controller; without it nothing is sent")
     ap.add_argument("--out", help="write a video"); ap.add_argument("--log", help="write a CSV file")
     ap.add_argument("--show", action="store_true"); ap.add_argument("--max-frames", type=int, default=0)
@@ -127,51 +175,51 @@ def main():
     if a.port and cfg["confirmed"] is not True:
         ap.error(f"check the CONFIRM values in {a.config} on the vehicle and set 'confirmed: true' before steering")
 
-    dev = pick_device()
-    model, net = load_model(a.weights, dev)
-    predict_mask(model, np.zeros((net["height"], net["width"], 3), np.uint8), net, dev)      # slow first run, before driving
+    net = Network(a.weights, a.engine)
+    classes = net.cfg["classes"]
     cam, veh = cfg["camera"], cfg["vehicle"]
-    source = ZedSource(cam) if a.zed else VideoSource(a.video, cam, a.zed_left)
-    estimator = LaneEstimator(source.projector, net["classes"].index("lane"), cfg["lane"])
+    source = ZedSource(cam) if a.zed else VideoSource(a.video, cam, a.zed_left, a.realtime)
+    estimator = LaneEstimator(source.projector, classes.index("lane"), cfg["lane"])
     pursuit = PurePursuit(veh, cfg["pursuit"], cam["ahead_of_rear_axle_m"])
     speed = veh["assumed_speed_kmh"] / 3.6                       # replace with the measured speed once it is connected
     link = writer = log = None
-    n, busy = 0, 0.0
-    seen = {}
+    n, seen, times = 0, {}, []
     try:
         if a.port:
             link = SteeringLink.open(a.port, veh["steering_ratio"], cfg["link"], veh["max_wheel_rate_dps"])
         if a.log:
             log = open(a.log, "w", newline="")
             table = csv.writer(log)
-            table.writerow(["time_s", "status", "centre_offset_m", "heading_deg", "wheel_deg", "loop_ms"])
+            table.writerow(["time_s", "status", "centre_offset_m", "heading_deg", "wheel_deg", "lookahead_m", "turn", "curvature_1pm",
+                            "network_ms", "steering_ms"])
         while not (a.max_frames and n >= a.max_frames):
             frame, t = source.read()
             if frame is None:                                    # end of the video, or the camera failed: stop
                 break
             t0 = time.monotonic()
-            mask = predict_mask(model, frame, net, dev)
+            mask = net.mask(frame)
+            t1 = time.monotonic()
             path = estimator.update(mask, t)
             angle = pursuit.update(path, speed, t)
             if link:
                 link.set(angle)
-            dt = time.monotonic() - t0
-            n, busy = n + 1, busy + dt
+            t2 = time.monotonic()
+            n += 1
+            times.append((1000 * (t1 - t0), 1000 * (t2 - t1)))
             seen[path.status] = seen.get(path.status, 0) + 1
             if log:
                 table.writerow([f"{t:.3f}", path.status, f"{path.offset_m:.3f}", f"{path.heading_deg:.2f}",
-                                f"{angle:.2f}", f"{1000 * dt:.1f}"])
+                                f"{angle:.2f}", f"{pursuit.ld or 0:.2f}", int(pursuit.turn), f"{pursuit.curve:.3f}",
+                                f"{times[-1][0]:.1f}", f"{times[-1][1]:.1f}"])
             if a.out or a.show:
-                view = draw(frame, mask, net["classes"], source.projector, path, pursuit, angle)
+                view = draw(frame, mask, classes, source.projector, path, pursuit, angle, sum(times[-1]))
                 if a.out:
                     view = view[: view.shape[0] // 2 * 2, : view.shape[1] // 2 * 2]
                     if writer is None:
                         writer = cv2.VideoWriter(a.out, cv2.VideoWriter_fourcc(*"mp4v"), source.fps, view.shape[1::-1])
                     writer.write(view)
-                if a.show:
-                    cv2.imshow("Lane Keep Assist (q = stop)", view)
-                    if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
-                        break
+                if a.show and not show(view):
+                    break
     except KeyboardInterrupt:
         pass
     finally:
@@ -185,7 +233,9 @@ def main():
         if a.show:
             cv2.destroyAllWindows()
     if n:
-        print(f"{n} frames, {1000 * busy / n:.0f} ms per frame on {dev} (perception + steering)")
+        total = np.sum(times, 1)
+        print(f"{n} frames on {net.name}. Latency: typical {np.median(total):.0f} ms, slowest 5% above {np.percentile(total, 95):.0f} ms "
+              f"(network {np.median(times, 0)[0]:.0f} ms, path + steering {np.median(times, 0)[1]:.1f} ms)")
         print("lane status:", ", ".join(f"{k} {100 * v / n:.0f}%" for k, v in sorted(seen.items(), key=lambda kv: -kv[1])))
 
 

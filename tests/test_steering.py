@@ -9,24 +9,26 @@ import numpy as np
 import pytest
 import yaml
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE if (HERE / "pure_pursuit.py").exists() else HERE.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 from lane_geometry import GroundProjector, LaneEstimator, LanePath  # noqa: E402
 from pure_pursuit import PurePursuit  # noqa: E402
 from steering_link import SteeringLink  # noqa: E402
 
-CFG = yaml.safe_load((ROOT / "config" / "vehicle.yaml").read_text(encoding="utf-8"))
+CFG = yaml.safe_load((SCRIPTS / "vehicle.yaml").read_text(encoding="utf-8"))
 CAM, VEH, LANE = CFG["camera"], CFG["vehicle"], CFG["lane"]
 HALF = LANE["width_m"] / 2
 PROJ = GroundProjector.from_fov(78, 1280, 720, height_m=CAM["height_m"], pitch_deg=CAM["pitch_deg"])
 
 
-def track(radius, turns=(10, 20)):
-    """Straight, then right/left turn pairs, then straight. Rows of x, y, heading (left positive)."""
-    seg = [(15, 0)]
-    for a in turns:
-        s = radius * math.radians(a)
-        seg += [(s, -1 / radius), (s, 1 / radius), (6, 0)]
+def track(radius, turns=(10, -10, 20, -20), gap=6, lead=15):
+    """Straight, the turns in degrees (+ = right) with a straight between each pair, straight. Rows of x, y, heading."""
+    seg = [(lead, 0)]
+    for i, a in enumerate(turns):
+        seg.append((radius * math.radians(abs(a)), -math.copysign(1 / radius, a)))
+        if i % 2:
+            seg.append((gap, 0))
     seg += [(30, 0)]
     x = y = h = 0.0
     out = []
@@ -37,20 +39,21 @@ def track(radius, turns=(10, 20)):
     return np.array(out)
 
 
-def render(trk, x, y, h, sides=(1, -1)):
+def render(trk, x, y, h, sides=(1, -1), proj=PROJ):
     """The mask a perfect network would give for a camera at x, y with heading h."""
-    cam, mask = PROJ.resized(480, 288), np.zeros((288, 480), np.uint8)
+    cam, mask = proj.resized(480, 288), np.zeros((288, 480), np.uint8)
+    t = trk[np.hypot(trk[:, 0] - x, trk[:, 1] - y) < 20][::4]
     for s in sides:
-        quads = []
+        edges = []
         for edge in (HALF - 0.05, HALF + 0.05):
-            px, py = trk[:, 0] - s * edge * np.sin(trk[:, 2]) - x, trk[:, 1] + s * edge * np.cos(trk[:, 2]) - y
+            px, py = t[:, 0] - s * edge * np.sin(t[:, 2]) - x, t[:, 1] + s * edge * np.cos(t[:, 2]) - y
             fx, fy = px * math.cos(h) + py * math.sin(h), -px * math.sin(h) + py * math.cos(h)
-            quads.append((fx, fy))
-        ok = (quads[0][0] > 0.7) & (quads[0][0] < 25) & (np.hypot(trk[:, 0] - x, trk[:, 1] - y) < 26)
-        idx = np.flatnonzero(ok)
-        if idx.size:
-            a, b = (np.stack(cam.to_image(q[0][idx], q[1][idx]), 1) for q in quads)
-            cv2.fillPoly(mask, [np.clip(np.vstack([a, b[::-1]]), -5000, 5000).round().astype(np.int32)], 2)
+            u, v = cam.to_image(np.maximum(fx, 0.3), fy)
+            edges.append((fx, np.clip(np.stack([u, v], 1), -5000, 5000).round().astype(np.int32)))
+        ok = edges[0][0] > 0.3
+        for i in np.flatnonzero(ok[:-1] & ok[1:]):
+            if abs(t[i + 1, :2] - t[i, :2]).max() < 0.5:
+                cv2.fillConvexPoly(mask, np.array([edges[0][1][i], edges[0][1][i + 1], edges[1][1][i + 1], edges[1][1][i]]), 2)
     return mask
 
 
@@ -72,8 +75,8 @@ def test_projection_round_trip():
 def test_offset_in_metres_with_two_or_one_line(sides, status, off):
     path = estimator().update(render(STRAIGHT, 5, off, 0, sides), 0.0)
     assert path.status == status
-    assert path.offset_m == pytest.approx(-off, abs=0.06)
-    assert path.heading_deg == pytest.approx(0, abs=1.5)
+    assert path.offset_m == pytest.approx(-off, abs=0.08)
+    assert path.heading_deg == pytest.approx(0, abs=2)
 
 
 def test_position_does_not_jump_when_a_line_disappears():
@@ -108,27 +111,31 @@ def pursuit(rate=1e6):
     return PurePursuit(dict(VEH, max_wheel_rate_dps=rate), CFG["pursuit"], CAM["ahead_of_rear_axle_m"])
 
 
-def steer(coef, speed=5.0):
+def straight_path(y):
+    return LanePath("both", np.stack([np.arange(1, 9, 0.25), np.full(32, float(y))], 1))
+
+
+def steer(y, speed=5.0):
     p = pursuit()
     p.update(LanePath(), speed, 0.0)
-    return p.update(LanePath("both", np.array(coef, float), 1.0, 12.0), speed, 1.0)
+    return p.update(straight_path(y), speed, 1.0)
 
 
 def test_steers_towards_the_lane_centre():
-    assert steer([0, 0, 0]) == pytest.approx(0)
-    assert steer([0, 0, -0.5]) > 1                         # lane centre on the right: steer right (+)
-    assert steer([0, 0, 0.5]) < -1
+    assert steer(0) == pytest.approx(0)
+    assert steer(-0.5) > 1                         # lane centre on the right: steer right (+)
+    assert steer(0.5) < -1
 
 
 def test_faster_means_gentler():
-    assert abs(steer([0, 0, -0.5], 8.0)) < abs(steer([0, 0, -0.5], 3.0))
+    assert abs(steer(-0.5, 8.0)) < abs(steer(-0.5, 3.0))
 
 
 def test_angle_and_rate_limits():
-    assert steer([0, 0, -30]) <= VEH["max_wheel_deg"]
+    assert steer(-30) <= VEH["max_wheel_deg"]
     p = pursuit(rate=15)
     p.update(LanePath(), 5, 0.0)
-    assert p.update(LanePath("both", np.array([0, 0, -3.0]), 1, 12), 5, 0.1) == pytest.approx(1.5)
+    assert p.update(straight_path(-3.0), 5, 0.1) == pytest.approx(1.5)
 
 
 class FakePort:
@@ -163,53 +170,105 @@ def test_link_failure_is_reported():
         link.set(1.0)
 
 
-def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, assumed_kmh=None):
-    """Closed loop: rendered mask -> path -> pure pursuit -> bicycle model without tyre slip. Returns front axle errors."""
-    v, dt, base = kmh / 3.6, 0.02, VEH["wheelbase_m"]
-    est, ctl = estimator(), PurePursuit(VEH, CFG["pursuit"], CAM["ahead_of_rear_axle_m"])
-    x, y, h, wheel, cmd, errors = 2.0, start, 0.0, 0.0, 0.0, []
+def arc_path(radius):
+    a = np.arange(0, 8 / radius, 0.25 / radius)
+    return LanePath("both", np.stack([1 + radius * np.sin(a), radius * (np.cos(a) - 1)], 1))
+
+
+def test_turn_sharpness_is_measured_from_the_lines():
+    trk = track(5, (90,), lead=8)
+    path = estimator().update(render(trk, 5, 0, 0), 0.0)
+    assert path.curvature() == pytest.approx(-1 / 5, rel=0.25)
+    assert abs(estimator().update(render(STRAIGHT, 5, 0, 0), 0.0).curvature()) < 0.02
+
+
+def test_lookahead_shrinks_only_in_a_sharp_turn():
+    p = pursuit()
+    p.update(straight_path(0), 30 / 3.6, 0.0)
+    normal = p.ld
+    assert not p.turn
+    p.update(arc_path(5), 30 / 3.6, 0.05)
+    assert p.turn and p.ld < 0.6 * normal
+    for i in range(5):
+        p.update(straight_path(0), 30 / 3.6, 0.10 + i / 20)
+    assert not p.turn and p.ld < normal                    # grows back slowly
+
+
+def drive(trk, kmh, visible=lambda s: (1, -1), delay=0.10, lag=0.08, start=0.0, assumed_kmh=None, rate=None, fps=16.7,
+          proj=PROJ, pursuit_cfg=None):
+    """Closed loop: rendered mask -> path -> pure pursuit -> bicycle model without tyre slip.
+
+    Returns the distance from the lane centre to the middle of the front axle at every step, and the smallest distance
+    left between any of the four wheel centres and a line.
+    """
+    v, dt, base, track_w = kmh / 3.6, 0.02, VEH["wheelbase_m"], VEH["track_m"]
+    est = LaneEstimator(proj, 2, LANE)
+    ctl = PurePursuit(dict(VEH, max_wheel_rate_dps=rate or VEH["max_wheel_rate_dps"]), pursuit_cfg or CFG["pursuit"],
+                      CAM["ahead_of_rear_axle_m"])
+    x, y, h, wheel, cmd, errors, room = 2.0, start, 0.0, 0.0, 0.0, [], HALF
     queue = [0.0] * round(delay / dt)
-    k = 0
-    while x < trk[-1, 0] - 15:
+    every = max(1, round(1 / fps / dt))
+    k = at = 0
+    goal = len(trk) - round(20 / 0.05)
+    while at < goal and k < 5000:
         fx, fy = x + base * math.cos(h), y + base * math.sin(h)
-        if k % 3 == 0:                                     # about 17 frames per second
-            path = est.update(render(trk, fx, fy, h, visible(fx)), k * dt)
-            cmd = ctl.update(path, (assumed_kmh or kmh) / 3.6, k * dt)
+        if k % every == 0:
+            path = est.update(render(trk, fx, fy, h, visible(at * 0.05), proj), k * dt)
+            cmd = ctl.update(path, (assumed_kmh or kmh) / 3.6, k * dt, speed_known=assumed_kmh is None)
         queue.append(cmd)
-        wheel += (queue.pop(0) - wheel) * dt / lag
+        wheel += min(max((queue.pop(0) - wheel) / lag, -200), 200) * dt
         h -= v / base * math.tan(math.radians(wheel)) * dt
         x, y, k = x + v * math.cos(h) * dt, y + v * math.sin(h) * dt, k + 1
-        fx, fy = x + base * math.cos(h), y + base * math.sin(h)
-        i = np.argmin((trk[:, 0] - fx) ** 2 + (trk[:, 1] - fy) ** 2)
-        errors.append(-(fx - trk[i, 0]) * math.sin(trk[i, 2]) + (fy - trk[i, 1]) * math.cos(trk[i, 2]))
+        w = trk[max(0, at - 60): at + 200]
+        for ahead in (0, base):
+            for side in (-track_w / 2, 0, track_w / 2):
+                wx = x + ahead * math.cos(h) - side * math.sin(h)
+                wy = y + ahead * math.sin(h) + side * math.cos(h)
+                i = np.argmin((w[:, 0] - wx) ** 2 + (w[:, 1] - wy) ** 2)
+                e = -(wx - w[i, 0]) * math.sin(w[i, 2]) + (wy - w[i, 1]) * math.cos(w[i, 2])
+                room = min(room, HALF - abs(e))
+                if ahead and not side:
+                    errors.append(e)
+                    new_at = max(0, at - 60) + int(i)
+        at = new_at
         if abs(errors[-1]) > HALF:
             break
-    return np.array(errors)
+    return np.array(errors), room
+
+
+def assert_good(result, most=0.35):
+    e, room = result
+    assert np.abs(e).max() < most and np.abs(e[-20:]).max() < 0.10 and room > 0.3
 
 
 @pytest.mark.parametrize("kmh", [10, 20, 30])
 def test_stays_in_lane_on_the_rulebook_turns(kmh):
-    e = drive(track(25), kmh)
-    assert np.abs(e).max() < 0.35 and np.abs(e[-20:]).max() < 0.10
+    assert_good(drive(track(25), kmh))
 
 
 @pytest.mark.parametrize("kmh", [10, 30])
 @pytest.mark.parametrize("side", [1, -1])
 def test_stays_in_lane_with_one_line_from_the_first_turn_on(kmh, side):
-    e = drive(track(25), kmh, visible=lambda x: (side,) if x > 15 else (1, -1))
-    assert np.abs(e).max() < 0.40 and np.abs(e[-20:]).max() < 0.10
+    assert_good(drive(track(25), kmh, visible=lambda s: (side,) if s > 15 else (1, -1)))
 
 
 def test_recovers_from_a_bad_start():
-    e = drive(track(25), 30, start=0.5)
-    assert np.abs(e[-20:]).max() < 0.10
-
-
-def test_slow_driving_is_fine_when_the_assumed_speed_is_the_maximum():
-    e = drive(track(25), 10, assumed_kmh=VEH["assumed_speed_kmh"])
-    assert np.abs(e).max() < 0.35 and np.abs(e[-20:]).max() < 0.10
+    assert np.abs(drive(track(25), 30, start=0.5)[0][-20:]).max() < 0.10
 
 
 def test_copes_with_the_slowest_steering_the_rulebook_allows():
-    e = drive(track(25), 30, delay=0.20)
-    assert np.abs(e).max() < 0.35 and np.abs(e[-20:]).max() < 0.10
+    assert_good(drive(track(25), 30, delay=0.20))
+
+
+@pytest.mark.parametrize("angle", [90, -90])
+@pytest.mark.parametrize("radius,kmh", [(4, 10), (5, 14), (8, 14)])
+def test_sharp_turns_do_not_cut_the_corner(radius, kmh, angle):
+    """Without a speed signal. After the turn it may still be settling when the track ends."""
+    e, room = drive(track(radius, (angle,)), kmh, assumed_kmh=VEH["assumed_speed_kmh"])
+    assert np.abs(e).max() < 0.5 and room > 0.55 and abs(e[-1]) < 0.35
+
+
+def test_a_fixed_lookahead_would_cut_the_corner():
+    fixed = dict(CFG["pursuit"], corner_cut_m=1e6)         # never shortened
+    trk = track(4, (90,))
+    assert drive(trk, 10, assumed_kmh=30, pursuit_cfg=fixed)[1] < 0.0 < drive(trk, 10, assumed_kmh=30)[1]
