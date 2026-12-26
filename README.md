@@ -63,6 +63,8 @@ Measured on 8 hand-labelled frames that were kept out of training:
 
 IoU is the overlap between the model's answer and our hand label (1.0 is a perfect match). Lane lines score lowest because they are only a few pixels wide.
 
+> The table and curve are from the first training run (`run1`). The weights in this branch are `run2`: `run1` fine-tuned with 53 more frames taken in tree shade. On 15 hand-marked frames kept out of training it finds 97% of the lane paint, `run1` found 86%.
+
 <img src="docs/images/training_curve.png" alt="Validation IoU per class over 80 training epochs" width="85%">
 
 > [!NOTE]
@@ -129,6 +131,7 @@ flowchart LR
 
 ```bash
 python scripts/06_drive.py --weights weights/best.pt --video my_video.mp4 --show    # shows the path and angle, sends nothing
+python scripts/06_drive.py --weights weights/best.pt --video my_video.mp4 --smooth  # every picture at normal speed
 python -m pytest tests    # includes simulated drives through the rulebook turns and sharp 90 degree turns
 ```
 

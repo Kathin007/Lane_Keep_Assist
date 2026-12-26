@@ -1,0 +1,61 @@
+# Only for testing on Sairam_lane.mp4. The camera values are estimates that make the lane in this video 3.5 m wide.
+# Everything else is the same as in vehicle.yaml.
+confirmed: false
+
+camera:
+  height_m: 2.13
+  pitch_deg: 7.7
+  yaw_deg: 0.0             # not estimated
+  hfov_deg: 65.0
+  lateral_offset_m: 0.0
+  ahead_of_rear_axle_m: 1.34
+
+vehicle:
+  wheelbase_m: 1.336       # REPORT   suspension table: 1336.04 mm (the steering calculation uses 1338 mm)
+  track_m: 1.321           # REPORT   1320.8 mm, used by the simulation in test_steering.py
+  tyre_width_m: 0.20       # CONFIRM  not in the report values used so far
+  max_wheel_deg: 35.0      # REPORT   inner lock 48.07 deg and outer lock 28.3 deg are 36 deg for a single middle wheel
+  max_wheel_rate_dps: 15.0 # CONFIRM  the steer-by-wire target is at least 15 deg/s at the tyre; faster helps in sharp turns
+  steering_ratio: 1.0      # CONFIRM  S:<angle> = road-wheel angle x this. Use 5.54 (REPORT) if the message is the
+                           #          steering-wheel angle
+  assumed_speed_kmh: 30.0  # CONFIRM  used while no speed signal is connected. Keep it at the fastest speed driven
+
+lane:
+  width_m: 3.5             # rulebook lane width, between the two painted lines
+  min_range_m: 1.0
+  max_range_m: 9.0         # paint further away is ignored: ground distance gets unreliable
+  width_tolerance: 0.30    # two lines are used together only if their spacing is within 30 % of width_m
+  max_gap_m: 1.5           # the path may bridge gaps in the paint up to this long
+  max_jump_m: 0.5          # a path that moves sideways more than this between two frames is not believed
+  hold_s: 0.3              # keep the last good path this long, then report the lane as lost
+
+pursuit:
+  lookahead_time_s: 0.7    # normal look-ahead distance = lookahead_time_s x speed + wheelbase
+  corner_cut_m: 0.25       # in a turn the look-ahead shrinks until the vehicle would cut the corner by no more than this
+  floor_time_s: 0.4        # ... but not below floor_time_s x speed + floor_gain x speed^2 + wheelbase, because a shorter
+  floor_gain: 0.036        #     look-ahead made the steering oscillate in the simulation (speed in m/s)
+  min_lookahead_m: 3.0     # ... and never below this
+  beyond_paint_m: 2.0      # ... and always this far past the first paint the camera sees. Nearer, the steering can
+                           #     ignore the bend; further, it cuts sharp corners
+  turn_accel_mps2: 4.0     # without a speed signal: nobody drives a turn faster than this sideways acceleration allows
+  smoothing: 0.8           # weight of the newest steering angle, 1.0 = no smoothing
+
+straight:                  # when the lane is straight, the wheels stay exactly straight (CENTRE); set for this hand-held video
+  length_m: 4.5            # the first metres of the path that must be straight
+  ahead_m: 9.0             # driving straight ahead this far must keep the tyres clear of both lines
+  # CENTRE starts when all of these hold for enter_s
+  bow_m: 0.25              # the path bends away from a straight line by less than this
+  direction_deg: 15.0      # the lane runs parallel to straight ahead within this angle; wide, the camera is held by hand
+  room_m: -0.6             # the person walks close to one line, so a vehicle's tyres would be over it; vehicle.yaml: 0.45
+  enter_deg: 8.0           # wide for the same reason; vehicle.yaml: 0.7
+  enter_s: 0.2
+  # CENTRE ends when the lane bends or turns away for leave_s, or at once when the room gets too small
+  leave_bow_m: 0.35
+  leave_direction_deg: 20.0
+  leave_s: 0.2
+  room_hysteresis_m: 0.10  # too small = this much less than room_m
+
+link:
+  baud_rate: 115200
+  send_hz: 50              # the steer-by-wire watchdog expects a message every 20 ms, even when the angle is constant
+  stale_s: 0.3             # no new command for this long: return the wheels gradually to straight

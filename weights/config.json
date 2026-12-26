@@ -1,19 +1,4 @@
-{
-  "data": "dataset",
-  "name": "run1",
-  "width": 480,
-  "height": 288,
-  "epochs": 80,
-  "batch": 8,
-  "lr": 0.001,
-  "encoder": "mobilenet_v2",
-  "workers": 2,
-  "no_pretrained": false,
-  "resume": null,
-  "seed": 0,
-  "classes": [
-    "background",
-    "road",
-    "lane"
-  ]
-}
+{"encoder": "mobilenet_v2", "width": 480, "height": 288, "classes": ["background", "road", "lane"],
+ "start_weights": "runs/run1/best.pt", "epochs": 25, "batch": 8, "lr": 0.0003, "seed": 0,
+ "frames": "39 round 1 + 53 round 2 (corrected)", "shade_augmentation": 0.3,
+ "round1_label_gaps": "ignored", "kept_out_of_training": "college_lane frames 220-420, 820-900, 1260-1460, 1580-1700, and all of Sairam_lane"}
