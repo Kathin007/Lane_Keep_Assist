@@ -7,7 +7,7 @@
   python 06_drive.py --weights runs/run1/best.pt --zed --show                      (live ZED 2i, sends nothing)
   python 06_drive.py --weights runs/run1/best.pt --zed --port /dev/ttyUSB0         (live, STEERS THE VEHICLE)
 
-In the window: q or Esc = stop, space = pause. Vehicle and camera values are in vehicle.yaml next to this script.
+In the window: q or Esc = stop, space = pause. The thin light blue line is straight ahead, the red dot is the aim point. Vehicle and camera values are in vehicle.yaml next to this script.
 --port is refused until they are marked as confirmed there. Wheel angles are at the road wheels, + = right.
 
 Latency is the time from having the picture to having the steering angle. It does not include the camera itself, the
@@ -131,6 +131,9 @@ def draw(frame, mask, classes, projector, path, pursuit, angle, ms):
     big = cv2.resize(mask, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
     view = overlay(frame, big, classes)
     s = frame.shape[1] / 1280
+    x = np.arange(projector.h, 12.0, 0.25)                       # thin line: where the vehicle goes with straight wheels
+    u, v = projector.to_image(x, 0 * x)
+    cv2.polylines(view, [np.stack([u, v], 1).round().astype(np.int32)], False, (255, 255, 0), max(1, round(2 * s)), cv2.LINE_AA)
     if path.ok:
         u, v = projector.to_image(path.points[:, 0], path.points[:, 1])
         colour = (0, 120, 255) if pursuit.turn else (255, 80, 0)
@@ -141,6 +144,8 @@ def draw(frame, mask, classes, projector, path, pursuit, angle, ms):
         cv2.circle(view, (int(u), int(v)), max(4, round(10 * s)), (0, 0, 255), -1, cv2.LINE_AA)
         bend = f"radius {1 / abs(pursuit.curve):.0f} m {'left' if pursuit.curve > 0 else 'right'}" if abs(pursuit.curve) > 0.01 else "straight"
         lines.append(f"{'TURN: look-ahead shortened to' if pursuit.turn else 'look-ahead'} {pursuit.ld:.1f} m   {bend}")
+        y = pursuit.target[1]
+        lines.append(f"lane centre at the red dot: {abs(y):.1f} m {'left' if y > 0 else 'right'} of straight ahead")
     for i, text in enumerate(lines):
         for colour, thick in (((0, 0, 0), 6), ((255, 255, 255), 2)):
             cv2.putText(view, text, (int(20 * s), int((40 + 38 * i) * s)), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, colour,

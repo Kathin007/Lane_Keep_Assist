@@ -113,6 +113,7 @@ def _nearest(points, p):
 class LaneEstimator:
     CELL_M, SIDE_M = 0.05, 7.0              # top view: cell size, and how far it reaches to each side
     MIN_LENGTH_M = 0.7                      # shorter pieces of paint are ignored
+    SHORT_M = 3.0                           # a path shorter than this is checked again without using the last path
 
     def __init__(self, projector, lane_id, cfg):
         self.cam, self.lane_id, self.cfg = projector, lane_id, cfg
@@ -141,7 +142,7 @@ class LaneEstimator:
         return top
 
     def _pieces(self, mask):
-        """Middle lines of the connected pieces of paint: a list of (points, directions)."""
+        """Middle lines of the connected pieces of paint: a list of (points, directions, not an end)."""
         top = self._top_view(mask)
         n, lab, box, _ = cv2.connectedComponentsWithStats(cv2.dilate(top, np.ones((5, 5), np.uint8)))
         dist = cv2.distanceTransform(cv2.copyMakeBorder(top, 1, 1, 1, 1, cv2.BORDER_REPLICATE), cv2.DIST_L2, 3)[1:-1, 1:-1]
@@ -160,14 +161,18 @@ class LaneEstimator:
 
     @staticmethod
     def _smooth(p):
-        """Each point moved to the middle of its neighbours within half a metre, and the line's unit direction there."""
+        """Each point moved to the middle of its neighbours within half a metre, the line's unit direction there, and
+        whether the line goes on to both sides of the point (False at its ends, True on a sharp corner)."""
         d = p[None] - p[:, None]
         near = (np.einsum("ijk,ijk->ij", d, d) < 0.25).astype(float)
         n = near.sum(1)
         mean = np.einsum("ij,ijk->ik", near, d) / n[:, None]
         cov = np.einsum("ij,ijk,ijl->ikl", near, d, d) / n[:, None, None] - mean[:, :, None] * mean[:, None, :]
         a = 0.5 * np.arctan2(2 * cov[:, 0, 1], cov[:, 0, 0] - cov[:, 1, 1])
-        return p + mean, np.stack([np.cos(a), np.sin(a)], 1)
+        dist = np.sqrt(np.einsum("ijk,ijk->ij", d, d))
+        ring = ((dist > 0.3) & (dist < 0.7)) / np.maximum(dist, 1e-6)
+        one_way = np.hypot(*np.einsum("ij,ijk->ki", ring, d)) / np.maximum((ring > 0).sum(1), 1)      # 1 = all on one side
+        return p + mean, np.stack([np.cos(a), np.sin(a)], 1), (one_way < 0.85) & (ring > 0).any(1)
 
     def _sides(self, pieces, guide):
         """Assign each piece to the left (1) or right (-1) line, judged by its end nearest to the vehicle."""
@@ -176,14 +181,14 @@ class LaneEstimator:
         guide = np.vstack([guide, guide[-1] + ahead * np.arange(STEP_M, 3.0, STEP_M)[:, None]])
         along = np.gradient(guide, axis=0)
         sides = {1: [], -1: []}
-        for p, d in pieces:
+        for p, d, inner in pieces:
             i = np.argmin(np.hypot(p[:, None, 0] - guide[None, :, 0], p[:, None, 1] - guide[None, :, 1]), 1)
             near = i <= i.min() + round(1.5 / STEP_M)
             v = p[near] - guide[i[near]]
             t = along[i[near]]
             off = float(np.median((t[:, 0] * v[:, 1] - t[:, 1] * v[:, 0]) / np.hypot(t[:, 0], t[:, 1])))
             if abs(abs(off) - self.half) < 0.8 * self.half:
-                sides[1 if off > 0 else -1].append((p, d))
+                sides[1 if off > 0 else -1].append((p, d, inner))
         return {s: tuple(np.concatenate(a) for a in zip(*v)) for s, v in sides.items() if v}
 
     # ---- pieces -> centre path --------------------------------------------------------------------------------------
@@ -194,15 +199,17 @@ class LaneEstimator:
         for _ in range(round(2 * self.cfg["max_range_m"] / STEP_M)):
             p = p + STEP_M * h
             found = {}
-            for s, (pts, dirs) in sides.items():
+            for s, (pts, dirs, inner) in sides.items():
                 i, d = _nearest(pts, p)
                 if not 0.4 * self.half < d < 1.6 * self.half:
                     continue
                 to = (pts[i] - p) / d
-                if abs(to @ dirs[i]) > 0.35:                         # not beside the line but past its end
-                    continue
                 out = np.array([-dirs[i][1], dirs[i][0]])            # at right angles to the line, away from the lane
                 out = out if out @ to > 0 else -out
+                if abs(to @ dirs[i]) > 0.35 or (pts[i] - out * self.half - p) @ h <= -0.5 * STEP_M:
+                    if not inner[i]:                                 # not beside the line but past its end
+                        continue
+                    out = to                                         # a sharp corner in the paint: go round it
                 along = np.array([out[1], -out[0]]) * s              # driving direction with this line on side s
                 centre = pts[i] - out * self.half
                 if along @ h > -0.2 and (centre - p) @ h > -0.5 * STEP_M:     # never step backwards at the end of a line
@@ -233,14 +240,23 @@ class LaneEstimator:
         pieces = self._pieces(mask)
         if not pieces:
             return None
-        guide = self.last.points if self.last.ok else np.stack([np.arange(0, 4, STEP_M), np.zeros(round(4 / STEP_M))], 1)
+        ahead = np.stack([np.arange(0, 4, STEP_M), np.zeros(round(4 / STEP_M))], 1)
+        path = self._follow(pieces, self.last.points if self.last.ok else ahead)
+        if self.last.ok and (path is None or len(path.points) * STEP_M < self.SHORT_M):
+            fresh = self._follow(pieces, ahead)                      # a wrong last path must not mislead the next frames
+            if fresh is not None and (path is None or len(fresh.points) > len(path.points)):
+                path = fresh
+        return path
+
+    def _follow(self, pieces, guide):
+        """The path when the left and right lines are told apart with the given guide, or None."""
         path = None
         for _ in range(2):                                           # second pass: far pieces judged by the new path
             sides = self._sides(pieces, guide)
             if not sides:
                 break
             pts, used = self._walk(sides, (0.0, 0.0), (1.0, 0.0))
-            if len(pts) * STEP_M < 1.0:
+            if len(pts) * STEP_M < 1.0 or (path is not None and len(pts) < len(path.points) / 2):
                 break
             status = "both" if min(used.values()) > 0.2 * len(pts) else "left" if used[1] > used[-1] else "right"
             path = LanePath(status, pts)

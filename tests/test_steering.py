@@ -116,6 +116,28 @@ def test_lines_with_wrong_spacing_are_not_averaged():
     assert estimator().update(mask, 0.0).status in ("left", "right")
 
 
+def test_a_wrong_last_path_does_not_mislead_the_next_frame():
+    """As at 16 s in college_lane: the last path pointed across the right line, which was then taken for the left one."""
+    est, trk = estimator(), track(4, (-90,), lead=6)
+    mask = render(trk, 3, 0, 0)
+    right = est.update(mask, 0.0)
+    est.last = LanePath("left", np.stack([np.arange(2, 3.5, 0.25), -0.8 * np.arange(0, 1.5, 0.25)], 1))
+    again = est._measure(mask)
+    assert len(again.points) > 0.8 * len(right.points) and again.status == "both"
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_goes_round_a_sharp_corner_in_the_paint(side):
+    """Only the inner line is seen and it has a corner of 90 degrees, 4 m ahead."""
+    s = np.arange(1, 4, 0.05)
+    line = np.vstack([np.stack([s, 0 * s + 1.75 * side], 1), np.stack([0 * s + 4, (0.75 + s) * side], 1)])
+    mask = np.zeros((288, 480), np.uint8)
+    u, v = PROJ.resized(480, 288).to_image(*line.T)
+    cv2.polylines(mask, [np.stack([u, v], 1).round().astype(np.int32)], False, 2, 4)
+    end = estimator().update(mask, 0.0).points[-1]
+    assert end[0] > 5 and side * end[1] > 1.5
+
+
 def pursuit(rate=1e6):
     return PurePursuit(dict(VEH, max_wheel_rate_dps=rate), CFG["pursuit"], CAM["ahead_of_rear_axle_m"])
 
